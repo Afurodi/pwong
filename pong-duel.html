@@ -1,0 +1,1526 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Pwong</title>
+<!--
+================================================================================
+ PWONG · v0.2.41 — a chaotic 2-player Pong duel, fully self-contained in one file.
+ No build step, no dependencies, no network access. Open in any modern browser.
+================================================================================
+
+ [1] WHAT IS THIS? (for humans)
+================================================================================
+ Pwong is local 2-player Pong on a 1280x720 canvas. First to 12 points wins.
+ Between points there is a mandatory shop phase: the point LOSER buys a skill
+ for their paddle, the point WINNER buys a GLOBAL EFFECT that hits BOTH
+ players. Buying is instant — there is NO confirm button; the round starts the
+ moment both players have bought. The game is deliberately chaotic: up to five
+ global effects can be active at once (each lasts 3 rounds and they stack),
+ and one of them (WARPED DIMENSION) bends the entire arena through a "warped
+ grid" that the ball rides along.
+
+ [2] CONTROLS
+================================================================================
+ Play, P1 (blue, left):    W / S move paddle (alt: A = W, D = S)
+ Play, P2 (orange, right): Arrow Up / Arrow Down (alt: Left = Up, Right = Down)
+ Shop (point loser):       P1: A/D column, W/S row, E buy · press buy again to undo
+                           P2: Left/Right column, Up/Down row, Enter/R-CTRL buy · undo = buy again
+ Shop (point winner):      P1: W/S choose effect, E buy
+                           P2: Left/Right choose effect, Enter or R-CTRL buy
+ Global:                   SPACE start / pause / rematch · M mute · F11 fullscreen · hold R restart ·
+                           while paused the bottom hint shows and the canvas gets a VOL slider +
+                           STEREO/MONO button (click / click-drag)
+ Grid lab (title screen):  drag on the canvas = slingshot · gear icon = parameters;
+        while open it is a FULL-BLEED editor (no title text, no dim veil)
+Debug / cheat codes:       type DEBUG (letters only, no input focused) — toggles the dev
+        panel: state jumps, live ball/physics tuning, skill & effect editors,
+        live grid editor. The same keystroke buffer accepts future cheat codes.
+
+ [3] MATCH FLOW / STATE MACHINE
+================================================================================
+ `state` is one of 'menu' | 'play' | 'shop' | 'over' (section "state" below).
+
+   menu ==SPACE==> play ==ball exits screen==> point() ==> shop
+    ^                ^     ^                                        |
+    |                |     '=== beginPlay(), once BOTH bought ====+
+    |                '=== serve(), after the serveT countdown
+    '============== SPACE on 'over' (rematch = reset())
+
+ When a round starts while WARPED DIMENSION is active, beginPlay() calls
+ rollWarpGrid(): a fresh Laplacian-random grid is generated every round.
+
+ [4] ECONOMY — SKILLS & GLOBAL EFFECTS
+================================================================================
+ Currencies (internal only — never shown as text; the shop shows brightness):
+   sp  — earned by the point LOSER  (1 per conceded point), spent on skills.
+   gsp — earned by the point WINNER (1 per scored point), spent on effects.
+
+ Skill tree — 5 branches x 2 tiers, 1 sp per tier (table BRANCHES):
+   SPEED  Swift I/II    +20% own paddle speed per tier          (paddleSpd)
+   SIZE   Guard I/II    +30px own paddle height per tier        (paddleH)
+   CHILL  Chill I/II    -8% opponent paddle speed per tier      (paddleSpd)
+   SPIN   Curve I/II    hits add curve: vy += spin*430*dt, spin decays (update)
+   HEX    Hex I/II      -15px opponent paddle height per tier   (paddleH, floor 50)
+
+ Global effects — 5 kinds, 1 gsp each, last 3 rounds, STACK (table GLOBALS):
+   0 GIANT BALL        ball radius 30 instead of 10               (ballR)
+   1 MOON GRAVITY      620 px/s^2 gravity, direction flips every 1.0-2.8 s
+   2 GHOST PADDLES     ONE shared roll per second: 25% chance BOTH paddles
+                       blink out together — never just one (update)
+   3 WARPED DIMENSION  renders the warped grid, ball rides it, stuck-ball
+                       limit rises 5 s -> 10 s        (warpOn, stuckLimit)
+   4 ANARCHY           random vy jitter, random spin kicks, screen shake
+
+ Stuck-ball rule (debug toggle dbg.stuck — OFF by default): hitT counts down
+ from stuckLimit() and resets on every paddle hit. At zero the re-serve only
+ fires while the ball is STILL ON THE LAST HITTER'S OWN HALF — once it has
+ crossed the centre half-line the rally is on its way, so the deadline just
+ re-arms. When it does fire, the ball freezes at the TRUE arena centre for
+ 2 s (floatT, "RE-SERVE IN n"), then stuckServe() turbo-serves it at
+ ball.speed*1.25 (capped at MAX_SPD — never slower) toward whoever stalled
+ it, with a whip-crack sound (sWhip).
+
+ [5] THE WARPED GRID — MATH (summary; full detail in the banner above buildGrid)
+================================================================================
+ Flat space vs screen space: ALL physics (ball, walls, paddles) happens in the
+ flat plane (x: 0..1, y: 0..9/16). The warp is purely a lens: rendering maps
+ flat -> screen through W(p) = p + sum_q D_q(p) (projBall / warpPx /
+ drawPaddleW / drawGridCv). The ball flies STRAIGHT lines in flat space that
+ appear bent on screen, riding every fold of the mesh.
+
+ Each hill q contributes a Gaussian bulge+twist displacement
+     D_q(p) = e^(-r2*inv) * ( k*rx - tw*ry ,  k*ry + tw*rx )
+ with inv = 1/(2 sigma^2), truncated at r2 = 16 sigma^2 (4 sigma). warpJ()
+ also returns the Jacobian [a,b,c,d]; invert() is a clamped Newton iteration
+ (40 steps, max step 0.05) mapping screen points back to flat space —
+ flatCenter() (the true arena centre) depends on it.
+
+ Symmetry: hills are replicated through a group of 2x2 matrices about the
+ canvas centre (group(): none/h/v/hv/pt/d/dd/kal/rot). The twist sign flips
+ with det(M), so mirrored copies swirl the opposite way. Base grid lines use
+ offsets (n - C/2)/C, themselves centre-symmetric, so the WHOLE picture is
+ exactly symmetric — both players face the same mirrored world.
+
+ Per-round randomness: rollWarpGrid() draws every parameter with lapRoll(),
+ a clamped Laplace sampler (sharp peak at the range centre, exponential
+ tails): seed 1-69 (integer) · mirror 50/50 point|mirror-h · hills 5-20 ·
+ spread 10-30 · strength 50-100 · twist 15-45 · variance 15-45 ·
+ average 10-20 · count-mode -10..+10. Constants stay put: pinch 0%,
+ sizes 1-30%, cells 48, line width 1.
+ Hill sizes: Box-Muller z folded into [smin,smax] around the average, then
+ t^expo with expo = 4^(-bias/100) (positive bias = fewer big hills).
+ Placement: best-of-K candidates (K = 1 + spread/100*39) maximising the
+ minimum distance to existing hills AND to their symmetry partners.
+ The mesh is rasterised ONCE per grid into the offscreen canvas gridCv
+ (drawGridCv) and blitted each frame; only the lens itself stays analytic.
+
+ [6] GRID LAB (the gear menu, title screen only)
+================================================================================
+ Mirrors the menu of the reference file warped-grid.html: seed text + random
+ button, 9 symmetry modes, cells / line width, slingshot settings (power,
+ ball size, colour, trail, aim guide, clear), warp settings (hills, spread,
+ strength, pinch, twist, outlines) and the hill-size distribution with a live
+ histogram (drawHist). WP is the single source of truth: readParams() pulls
+ DOM -> WP, syncMenu() pushes WP -> DOM. Slider edits are debounced through
+ schedule() (one rebuild per animation frame). Slingshot balls live in flat
+ space and are drawn through the same lens (sballs / stepSballs /
+ drawSlingshot). While the lab is open draw() skips the 'menu' overlay
+ entirely — no "Pwong" title text, no dim veil — so the canvas is a
+ full-bleed grid editor at full mesh brightness.
+
+ [7] CODE MAP (for LLMs & maintainers)
+================================================================================
+ One inline script, strict mode, no modules, no globals beyond this file. Sections
+ in order (each has a banner comment):
+   audio             WebAudio synth through ONE master gain (VOL slider on
+                     the pause bar): beep(f,d,type,vol,f2,pan), sPaddle/sWall
+                     stereo-panned by ball x, sScore/sBuy/sSell/sDeny/sWin,
+                     sWhip() noise-burst whip crack. Context pre-unlocked on
+                     the first key/pointer gesture (fixes the delayed first hit).
+   skills & globals  BRANCHES + GLOBALS tables, state variables, hasG(),
+                     stuckLimit(), mkPlayer(), reset(), ballR(), serve(),
+                     stuckServe().
+   warped grid       math + generation: warpJ, warp, invert, warpPx, warpOn,
+                     flatCenter, projBall, drawPaddleW, lapRoll,
+                     rollWarpGrid, buildGrid, drawGridCv.
+   slingshot         pointer drag -> flat-space balls (sballs, stepSballs,
+                     drawSlingshot).
+   grid lab menu     menu DOM template, MIDS, readParams, schedule, syncMenu,
+                     drawHist, wiring (gear / close / random / clear).
+   paddleH/spd       skill effects as pure functions of owned tiers.
+   shop logic        buyFor (buy = confirm, no button), navFor, beginPlay.
+   input             one keydown handler routed by state; ignores keys while
+                     a grid-lab input is focused; Esc closes the lab.
+   update            physics per frame: paddles, 2-substep ball move, wall +
+                     paddle bounce, spin, gravity, ghost roll, anarchy,
+                     stuck-ball float + re-serve, scoring via point().
+   render            draw(): device-pixel transform (RS), shake, effect tints,
+                     grid, centre line, scores, trail, paddles, ball,
+                     overlays, version stamp 'v0.2.41'.
+   shop & panels     overlay, panel, drawShop, drawTree, drawGlobals.
+   debug panel       type-'debug' cheat buffer (CODES / feedType) + DOM side
+                     panel on the RIGHT: state jumps, live tuning of
+                     SERVE_SPD/MAX_SPD/ACC + linger factor, game-speed time
+                     scale, trail length (0.2x-5x), immortal wall bounce,
+                     stuck-ball rule toggle (off by default), panel-opacity
+                     slider, skill & currency editors, global-effect toggles +
+                     duration, and a LIVE grid editor that writes straight
+                     into WP and rebuilds through syncMenu()+schedule() — the
+                     title lab's generator, zero duplication; forceWarp /
+                     lockGrid switches. Every fired cheat code beep-confirms.
+   loop & init       rAF loop (dt clamped to 50 ms, scaled by dbg.ts), hold-R
+                     restart, menu
+                     housekeeping, fitCanvas() device-pixel sizing (resize +
+                     fullscreenchange), F11 fullscreen toggle, boot:
+                     reset(); state='menu'; fitCanvas(); rollWarpGrid();
+                     requestAnimationFrame(loop).
+
+ Key invariants (do not break):
+   * Physics NEVER uses warped coordinates; only rendering does.
+   * gridCv changes only inside buildGrid()/drawGridCv().
+   * The shop has NO confirm button: buyFor() sets confirmed immediately and
+     beginPlay() starts the round as soon as both players confirmed.
+   * GHOST PADDLES uses ONE shared roll: P1.ginv === P2.ginv always.
+   * globAct entries are {i, left}; point() decrements left every scored
+     point; re-buying the same effect refreshes left = 3; effects stack.
+   * Every warp parameter lives in WP; the DOM never holds truth. buildGrid()
+    consumes WP AS-IS — readParams() belongs to the menu wiring (schedule /
+    syncMenu) only; calling it inside buildGrid() clobbers rollWarpGrid()'s
+    per-round rolls with stale DOM values (v0.2 bug: mirror fell back to
+    'none', killing the in-game grid symmetry).
+  * Canvas + gridCv backing stores follow devicePixelRatio (fitCanvas),
+    capped at 2560x1440; draw() sets cx.setTransform(RS,...) every frame and
+    blits gridCv at logical size — all game coordinates stay 1280x720.
+   * With the gear lab open (menuOpen) the 'menu' state draws NO overlay —
+     no 'Pwong' title, no dim veil; the canvas is a full-bleed editor.
+   * Anti-blur contract: fitCanvas() uses an integer CSS box (backing maps
+     1:1 to screen pixels at dpr 1) and all text goes through ftext(), which
+     snaps glyph origins to whole device pixels at the current RS.
+   * The debug panel never forks grid truth: its grid controls write into WP and
+     rebuild through syncMenu()+schedule() (the lab wiring), so the title lab
+     and the in-play editor can never disagree.
+   * SERVE_SPD / MAX_SPD / ACC are let-bound so the debug panel can rewrite them
+     live; reset() deliberately does NOT restore them (debug values persist;
+     the panel has an explicit 'restore ball defaults' button).
+   * Machine-readable copy of all of the above: JSON block id="pwong-doc".
+
+ [8] TUNING CONSTANTS (top of the script)
+================================================================================
+   W=1280 H=720 arena · WIN=12 points to win · PW=14 paddle width ·
+   BR=10 paddle corner radius · BASE_H=110 paddle height · BASE_SPD=480
+   paddle speed px/s · SERVE_SPD=400 first-serve speed · MAX_SPD=1800
+   hard ball-speed cap (never surpassed) · ACC=1.045 base speed-up per hit ·
+   LINGER=0.66: a new round serves at last round's final speed * LINGER,
+   floored at 400 · accAt(s): the per-hit multiplier eases linearly from
+   ACC up to 830, to ACC-0.025 at 1200, to ACC-0.035 at 1400, flat beyond ·
+   G=80/3 background grid spacing · HH=9/16 warp-space aspect (flat y is
+   scaled so warp space is 1 x 9/16).
+   SERVE_SPD, MAX_SPD and ACC are `let` — the debug panel (type DEBUG)
+   rewrites them live; everything else on this line is const.
+
+ [9] CHANGELOG
+================================================================================
+   v0.1     2-player Pong: WASD vs arrows, 1280x720, first to 12, WebAudio
+            SFX, skill tree.
+   v0.1.1   version stamp added; mandatory no-confirm shop; chaotic globals.
+   v0.1.91  shared ghost-paddle roll; warped-grid rework; WARPED DIMENSION
+            10 s stuck rule + floating re-serve with whip crack; global
+            effects last 3 rounds and stack.
+   v0.2     warped grid ported from warped-grid.html (Gaussian bulge+twist
+            hills, symmetry groups, Laplacian per-round rolls); ball rides
+            the grid (flat physics, lens rendering); "Pwong" title screen;
+            gear menu with slingshot; this documentation.
+   v0.2.1   in-game grid symmetry fix: buildGrid() no longer calls
+            readParams(), so rollWarpGrid()'s rolls survive — the in-game
+            grid is now exactly point- or left-right-mirror-symmetric, same
+            as the grid-lab path; grid-lab menu title heading removed; F11
+            fullscreen; device-pixel rendering (DPR/resize aware, capped at
+            2560x1440) — no more blurry text; changelog extracted to
+            changelog.txt.
+   v0.2.15  grid lab is now a full-bleed editor: with the gear menu open the
+            canvas shows the bare mesh at full brightness — no "Pwong"
+            title, no dim veil. Sharpness pass: integer CSS box + exact
+            device-pixel backing store, pixel-snapped text (ftext) so
+            Courier New stays crisp at any scale, and a two-pass mesh (faint
+            glow + brighter core line snapped to whole device pixels).
+   v0.2.2   debug mode: typing DEBUG anywhere toggles a dev side panel, via a
+            generic rolling keystroke buffer (CODES / feedType) — future cheat
+            codes are just more CODES entries. Panel: state jumps (play/shop/
+            over/menu/reset), live ball tuning (speed, serve speed, accel per
+            hit, max cap), game-speed time scale, IMMORTAL wall bounce (ball
+            also bounces off the goal walls — rallies never end), per-player
+            skill-tier + sp/gsp editors, global-effect toggles with live
+            duration editing, and a LIVE grid editor that writes straight into
+            WP (same generator as the title lab) with force-warp and grid-lock
+            switches, plus a live state/FPS readout.
+   v0.2.4   shop clean-up: INTERMISSION title, needless hint lines removed,
+            per-skill descriptions moved under their columns, "· ACTIVE"
+            spacing fixed, Ghost-paddle desc reworded, buy key undoes a just-
+            made purchase before the round starts. Bottom hint only while
+            paused, now with "R restart", a canvas VOL slider and a
+            STEREO/MONO button. Audio runs through one master gain, paddle/
+            wall hits are stereo-panned, and the context pre-unlocks on the
+            first gesture (fixes the delayed first hit). Speed rework: new
+            rounds serve at last speed * 0.66 (floor 400), hard cap 1800,
+            per-hit acceleration eases 1.045 -> 1.02 -> 1.01 with speed,
+            stuck re-serve is a turbo (speed * 1.25) gated by dbg.stuck
+            (OFF by default) and only fires while the ball hasn't crossed
+            the half-line. Trail 2x (debug slider 0.2-5x). Cheat codes
+            beep-confirm. Debug panel moved right, opacity slider added.
+            Alt movement keys in play: A/D = W/S, Left/Right = Up/Down.
+   v0.2.41 trail fix: the debug trail-length slider now TRUNCATES to the cap
+            (splice) — the old push-then-shift-by-one was net zero once past
+            the cap, so lowering the slider froze the trail at its old length.
+            Trail dots are sampled at a fixed 60 Hz of game time (length is
+            now display-rate independent) and drawn with a size/opacity floor,
+            so even the 5-point 0.2x tail is clearly visible instead of
+            vanishing under the ball's glow.
+================================================================================
+-->
+<script type="application/json" id="pwong-doc">
+{
+  "name": "Pwong",
+  "version": "0.2.41",
+  "kind": "single-file HTML5 canvas game; no dependencies; open in a browser",
+  "docs": "see the HTML comment directly above this block for prose documentation",
+  "arena": { "width": 1280, "height": 720, "winScore": 12 },
+  "states": {
+    "menu": "title screen; slingshot lab active; gear icon opens the grid lab — while open, no overlay is drawn (full-bleed editor: no title text, no dimming)",
+    "play": "rally; serveT counts down before serve(); SPACE pauses",
+    "shop": "mandatory buys after a point; round starts when both confirmed; pressing the buy key again before the round starts sells/undoes the purchase just made",
+    "over": "winner screen; SPACE rematches via reset()"
+  },
+  "controls": {
+    "p1Move": ["w", "s", "alt during play: a = w, d = s"],
+    "p2Move": ["ArrowUp", "ArrowDown", "alt during play: ArrowLeft = ArrowUp, ArrowRight = ArrowDown"],
+    "p1ShopLoser": { "column": ["a", "d"], "row": ["w", "s"], "buy": "e" },
+    "p2ShopLoser": { "column": ["ArrowLeft", "ArrowRight"], "row": ["ArrowUp", "ArrowDown"], "buy": ["Enter", "ControlRight"] },
+    "shopWinner": { "choose": "p1: w/s · p2: Left/Right", "buy": "e / Enter" },
+    "global": { "space": "start, pause, rematch", "m": "mute", "f11": "toggle fullscreen", "holdR": "restart after 1.2s", "escape": "close grid lab / debug panel", "typeDebug": "type debug anywhere (no input focused) to toggle the dev panel; every fired code beep-confirms", "pauseBar": "the bottom hint line draws only while paused (FIRST TO 12 · SPACE resume · R restart · M mute · F11) and the canvas gets a VOL click-drag slider + STEREO/MONO toggle button" }
+  },
+  "debugPanel": {
+    "open": "type 'debug' anywhere (letters only, no input focused); generic rolling buffer CODES/feedType — future cheat codes are just more CODES entries",
+    "stateJumps": ["play","shop","over","menu","reset"],
+    "ball": ["live ball-speed slider (tracks ball.speed each frame)","serve speed (SERVE_SPD)","acceleration per hit (ACC)","max-speed cap (MAX_SPD)","restore ball defaults"],
+    "physics": ["game speed = time scale on update() (0.1-3x; substeps scale too)","IMMORTAL wall bounce: ball also bounces off the GOAL walls, so rallies never end and the ball cannot die","paused checkbox"],
+    "skills": "per-player tier steppers (0-2 per branch), sp/gsp steppers (+/- and +5), MAX/CLEAR tier buttons, live computed paddle stats",
+    "effects": "checkbox per global (adds/removes globAct entries), duration slider rewrites `left` of active AND new entries",
+    "gridLive": "writes straight into WP and rebuilds through syncMenu()+schedule() — the title lab's generator/rasteriser, zero duplication; forceWarp overrides warpOn(); lockGrid makes beginPlay() skip rollWarpGrid() so manual edits survive the round",
+    "info": "live readout: state, paused, score, fps, ball v/pos/spin, timers, stuck limit, time scale, effects with rounds left, grid params, warpOn"
+  },
+  "currencies": {
+    "sp": "earned by the point LOSER; buys skills (1 per tier)",
+    "gsp": "earned by the point WINNER; buys global effects (1 per purchase)"
+  },
+  "skills": [
+    { "branch": "SPEED", "tiers": ["Swift I", "Swift II"], "effect": "+20% own paddle speed per tier" },
+    { "branch": "SIZE", "tiers": ["Guard I", "Guard II"], "effect": "+30px own paddle height per tier" },
+    { "branch": "CHILL", "tiers": ["Chill I", "Chill II"], "effect": "-8% opponent paddle speed per tier" },
+    { "branch": "SPIN", "tiers": ["Curve I", "Curve II"], "effect": "paddle hits add curve; vy += spin*430*dt, spin decays" },
+    { "branch": "HEX", "tiers": ["Hex I", "Hex II"], "effect": "-15px opponent paddle height per tier (floor 50)" }
+  ],
+  "globalEffects": [
+    { "i": 0, "name": "GIANT BALL", "effect": "ball radius 30 instead of 10" },
+    { "i": 1, "name": "MOON GRAVITY", "effect": "620 px/s^2 gravity, direction flips every 1.0-2.8 s" },
+    { "i": 2, "name": "GHOST PADDLES", "effect": "one shared roll per second, 25%: BOTH paddles invisible together" },
+    { "i": 3, "name": "WARPED DIMENSION", "effect": "renders warped grid, ball rides it, stuck-ball limit 5s -> 10s, new grid each round" },
+    { "i": 4, "name": "ANARCHY", "effect": "random vy jitter, random spin kicks, screen shake" }
+  ],
+  "globalEffectRules": { "duration": "3 scored points each", "stacking": true, "repurchase": "refreshes to 3" },
+  "stuckBallRule": {
+    "gatedBy": "dbg.stuck — a debug-panel toggle, OFF by default; when off the timer just re-arms and the rally continues",
+    "timer": "hitT starts at stuckLimit() (5, or 10 with WARPED DIMENSION), resets on every paddle hit",
+    "halfLineGate": "on expiry the re-serve fires only while the ball is still on the last hitter's own half; once it has crossed the centre half-line the deadline re-arms instead",
+    "onExpire": "ball freezes at the true arena centre (flatCenter) for 2 s, then stuckServe() turbo-serves it at ball.speed*1.25 (capped at MAX_SPD, never slower) toward the player who stalled it, with a whip-crack sound"
+  },
+  "warpedGrid": {
+    "space": "physics runs in flat space (x 0..1, y 0..9/16); warp is render-only lens",
+    "map": "W(p) = p + sum_q D_q(p)",
+    "hillDisplacement": "D_q(p) = e^(-r2*inv) * (k*rx - tw*ry, k*ry + tw*rx), inv = 1/(2 sigma^2), truncated at r2 = 16 sigma^2",
+    "inverse": "invert(): clamped Newton iteration on the Jacobian from warpJ(), 40 steps, max step 0.05",
+    "symmetry": "hills replicated through 2x2 matrix group about canvas centre; twist sign flips with det(M); grid-line offsets (n-C/2)/C are centre-symmetric",
+    "perRoundRoll": {
+      "sampler": "lapRoll(): clamped Laplace, sharp peak at range centre, exponential tails",
+      "seed": "1-69 integer",
+      "mirror": "50/50 'pt' or 'h'",
+      "hills": "5-20", "spread": "10-30", "strength": "50-100", "twist": "15-45",
+      "variance": "15-45", "average": "10-20", "countMode": "-10..+10"
+    },
+    "constants": { "pinch": "0%", "sizeRange": "1-30% of canvas width", "cells": 48, "lineWidth": 1 },
+    "sizes": "Box-Muller z folded into [smin,smax] around average, then t^expo, expo = 4^(-bias/100)",
+    "placement": "best-of-K candidates, K = 1 + spread/100*39, maximising min distance to hills and symmetry partners",
+    "raster": "mesh drawn ONCE per grid into offscreen canvas gridCv (drawGridCv), blitted per frame"
+  },
+  "slingshot": {
+    "where": "title screen only",
+    "how": "drag on canvas; ball flies straight in FLAT space at velocity (start-current)*power and is drawn through the warp lens",
+    "internals": "sballs[] with flat pos/vel + screen trail; stepSballs integrates; culled after 40 s or off-bounds"
+  },
+  "constants": {
+    "W": 1280, "H": 720, "WIN": 12, "PW": 14, "BR": 10,
+    "BASE_H": 110, "BASE_SPD": 480, "SERVE_SPD": 400,
+    "MAX_SPD": 1800, "ACC": 1.045, "LINGER": 0.66,
+    "accAt": "per-hit multiplier eases linearly: ACC up to 830, ACC-0.025 at 1200, ACC-0.035 at 1400, flat beyond",
+    "lingering": "a new round serves at last round's final ball speed * LINGER, floored at 400 (first serve of a match uses SERVE_SPD)",
+    "G": "80/3 (background grid spacing)", "HH": "9/16 (warp-space aspect)"
+  },
+  "invariants": [
+    "physics never uses warped coordinates; only rendering does",
+    "gridCv changes only inside buildGrid()/drawGridCv()",
+    "shop has no confirm button: buy = confirm; round starts when both confirmed",
+    "ghost paddles always share one roll (P1.ginv === P2.ginv)",
+    "globAct entries are {i, left}; left decrements per scored point; effects stack",
+    "WP object is the single source of truth for all grid parameters",
+    "buildGrid() consumes WP as-is; readParams() is menu wiring only (schedule/syncMenu) — never inside buildGrid(), or rollWarpGrid()'s rolls get clobbered",
+    "canvas + gridCv backing stores are device-pixel sized (fitCanvas, capped 2560x1440); draw() applies cx.setTransform(RS,...) and blits gridCv at logical size",
+    "with the grid lab open (menuOpen) the menu state draws no overlay — no Pwong title, no dim veil; the canvas is a full-bleed editor",
+    "anti-blur contract: fitCanvas() uses an integer CSS box (backing maps 1:1 to screen pixels at dpr 1); all text goes through ftext(), which snaps glyph origins to whole device pixels",
+
+    "the debug panel never forks grid truth: its grid controls write into WP and rebuild via syncMenu()+schedule() (the lab wiring), so the title lab and the in-play editor can never disagree",
+    "SERVE_SPD / MAX_SPD / ACC are let-bound for live debug editing; reset() deliberately does NOT restore them (explicit restore button in the panel)"
+  ],
+  "sections": ["audio", "skills & globals", "state", "warped grid", "slingshot", "grid lab menu", "paddleH/spd", "shop logic", "input", "update", "render", "shop & panels", "loop & init"],
+  "changelog": [
+    { "version": "0.1", "changes": "2-player Pong: WASD vs arrows, 1280x720, first to 12, WebAudio SFX, skill tree" },
+    { "version": "0.1.1", "changes": "version stamp; mandatory no-confirm shop; chaotic global effects" },
+    { "version": "0.1.91", "changes": "shared ghost roll; warped-grid rework; 10 s stuck rule + floating whip re-serve; effects last 3 rounds and stack" },
+    { "version": "0.2", "changes": "warped-grid.html port (Gaussian hills, symmetry groups, Laplacian rolls); ball rides grid; Pwong title screen; gear menu + slingshot; documentation" },
+    { "version": "0.2.1", "changes": "in-game grid symmetry fix (buildGrid no longer clobbers rolls — mirror is always pt|h as rolled); grid-lab menu title removed; F11 fullscreen; device-pixel rendering up to 2560x1440; changelog extracted to changelog.txt" },
+    { "version": "0.2.15", "changes": "grid lab = full-bleed editor (no Pwong overlay / no dim while open); sharpness: integer CSS box + device-pixel backing store, pixel-snapped text (ftext), two-pass mesh (faint glow + brighter core snapped to whole device pixels)" },
+
+    { "version": "0.2.2", "changes": "debug mode: type 'debug' to toggle a dev side panel built on a generic cheat-code keystroke buffer (CODES/feedType). State jumps (play/shop/over/menu/reset), live ball tuning (speed / serve speed / accel per hit / max cap), game-speed time scale, IMMORTAL wall-bounce toggle, per-player skill-tier and sp/gsp editors, global-effect toggles with live duration editing, and a live grid editor writing straight into WP (title-lab generator reused) with force-warp and grid-lock switches" },
+    { "version": "0.2.4", "changes": "shop clean-up (INTERMISSION title, less hint text, per-skill descriptions under their columns, reworded global descs, '· ACTIVE' spacing, buy key undoes a purchase before the round starts); pause-only bottom hint with R-restart info + canvas VOL slider + STEREO/MONO button; audio master gain, stereo-panned paddle/wall hits, pre-unlocked AudioContext; speed rework (lingering serve speed *0.66 floored at 400, MAX_SPD 1800, accAt speed-eased acceleration, stuck turbo = speed*1.25); stuck rule gated by dbg.stuck (off by default) + half-line condition; trail 2x with 0.2-5x debug slider; cheat-code beep confirmation; debug panel moved right with opacity slider; alt movement keys A/D and Left/Right during play" },
+    { "version": "0.2.41", "changes": "trail fixes: the debug trail-length slider now truncates the trail with splice — the old push-then-shift-by-one was net zero once past the cap, so lowering the slider froze the trail at its old length; trail points are sampled at a fixed 60 Hz of game time so trail length is display-rate independent; trail dots are drawn with a size/opacity floor so even the 5-point 0.2x tail is visible instead of vanishing under the ball glow" }
+  ]
+}
+</script>
+<style>
+html,body{margin:0;height:100%;background:#0b0e1a;display:flex;align-items:center;justify-content:center;font-family:'Segoe UI',system-ui,sans-serif}
+canvas{border-radius:12px;box-shadow:0 0 60px #000a,0 0 24px #1e90ff22}
+#gear{position:fixed;top:14px;right:14px;z-index:6;width:44px;height:44px;border-radius:10px;background:#141922ee;color:#8ea0ff;border:1px solid #252c3a;font-size:22px;cursor:pointer;display:none;line-height:1}
+#gear:hover{border-color:#5f7bff;color:#fff}
+#gear.open{right:362px}
+body.dbg-open #gear{right:346px} /* debug panel now lives on the RIGHT — shift the gear clear of it */
+#menu{position:fixed;top:0;right:0;bottom:0;width:340px;z-index:5;background:#141922;border-left:1px solid #252c3a;padding:16px 18px 28px;overflow-y:auto;display:none;color:#e8ebf2;font:14px/1.4 system-ui,-apple-system,'Segoe UI',sans-serif;box-sizing:border-box}
+#menu *{box-sizing:border-box}
+#menu h1{font-size:18px;margin:0 0 2px;letter-spacing:-.01em}
+#menu .sub{color:#8791a6;margin:0 0 14px;font-size:12.5px}
+#menu h2{font-size:13px;margin:20px 0 8px;padding-top:14px;border-top:1px solid #252c3a;font-weight:650}
+#menu .r{display:grid;grid-template-columns:1fr auto;gap:2px 8px;margin:9px 0}
+#menu .r span{color:#8791a6}
+#menu .r output{font-variant-numeric:tabular-nums}
+#menu .r input[type=range]{grid-column:1/3;width:100%;accent-color:#5f7bff;margin:2px 0}
+#menu .f{display:flex;gap:8px;align-items:center;margin:9px 0}
+#menu .f>span{color:#8791a6;min-width:64px}
+#menu input[type=text],#menu select{flex:1;min-width:0;background:#0b0e1a;color:#e8ebf2;border:1px solid #252c3a;border-radius:6px;padding:7px 9px;font:inherit}
+#menu input[type=color]{width:38px;height:30px;padding:0;border:1px solid #252c3a;border-radius:6px;background:none}
+#menu button{background:#0b0e1a;color:#e8ebf2;border:1px solid #252c3a;border-radius:6px;padding:7px 11px;font:inherit;cursor:pointer}
+#menu button:hover{border-color:#5f7bff}
+#menu :focus-visible{outline:2px solid #5f7bff;outline-offset:2px}
+#menu .chk{display:flex;gap:8px;align-items:center;margin:9px 0;color:#8791a6}
+#menu #hist{width:100%;height:64px;display:block;margin-top:6px}
+#menu #stats{color:#8791a6;font-size:12px;margin-top:4px}
+#mclose{position:absolute;top:10px;right:12px;padding:2px 8px!important}
+#c{touch-action:none}
+#dbg{position:fixed;top:0;right:0;bottom:0;width:330px;z-index:7;background:#141922;border-left:1px solid #252c3a;padding:12px 16px 24px;overflow-y:auto;display:none;color:#e8ebf2;font-size:13px}
+#dbg *{box-sizing:border-box}
+#dbg .hd{display:flex;align-items:center;gap:8px}
+#dbg .hd b{color:#6ee89a;font-size:16px;letter-spacing:.08em}
+#dbg .hd span{color:#8791a6;font-size:11px;flex:1}
+#dbg h2{font-size:12.5px;margin:16px 0 6px;padding-top:12px;border-top:1px solid #252c3a;font-weight:650}
+#dbg .sub{color:#8791a6;font-size:12px}
+#dbg .r{display:grid;grid-template-columns:1fr auto;gap:2px 8px;margin:7px 0}
+#dbg .r span{color:#8791a6}
+#dbg .r output{font-variant-numeric:tabular-nums;color:#6ee89a}
+#dbg .r input[type=range]{grid-column:1/3;width:100%;accent-color:#6ee89a;margin:2px 0}
+#dbg .f{display:flex;gap:6px;align-items:center;margin:7px 0}
+#dbg .f>span{color:#8791a6;min-width:52px;font-size:12px}
+#dbg input[type=text],#dbg select{flex:1;min-width:0;background:#0b0e1a;color:#e8ebf2;border:1px solid #252c3a;border-radius:6px;padding:6px 8px;font:inherit}
+#dbg button{background:#0b0e1a;color:#e8ebf2;border:1px solid #252c3a;border-radius:6px;padding:5px 9px;font:inherit;cursor:pointer}
+#dbg button:hover{border-color:#6ee89a}
+#dbg button.sel{border-color:#6ee89a;color:#6ee89a}
+#dbg .btnrow{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+#dbg .chk{display:flex;gap:8px;align-items:center;margin:7px 0;color:#8791a6}
+#dbg .step{min-width:26px;padding:2px 6px}
+#dbg .info{white-space:pre;background:#0b0e1a;border:1px solid #252c3a;border-radius:6px;padding:8px 10px;color:#6ee89a;font:11.5px/1.55 Consolas,"Courier New",monospace;margin:8px 0;overflow-x:auto}
+#dbg :focus-visible{outline:2px solid #6ee89a;outline-offset:2px}
+</style></head><body>
+<canvas id="c" width="1280" height="720"></canvas>
+<button id="gear" title="Grid lab">⚙</button>
+<div id="menu"></div>
+<div id="dbg"></div>
+<script>
+"use strict";
+/* ============================================================================
+   PWONG v0.2.41 — code map (full prose docs in the HTML comment above <style>,
+   machine-readable copy in the JSON block id="pwong-doc"). Sections, in order:
+     1  audio             WebAudio SFX: beep() w/ pan + master gain, sWhip() noise burst
+     2  skills & globals  BRANCHES/GLOBALS tables, state vars, reset/serve
+     3  warped grid       warp math (warpJ/invert), rolls (lapRoll/rollWarpGrid),
+                          generation (buildGrid) + raster (drawGridCv)
+     4  slingshot         flat-space balls drawn through the warp lens
+     5  grid lab menu     DOM template + readParams/schedule/syncMenu/drawHist
+     6  paddleH/spd       skill effects as pure functions
+     7  shop logic        buyFor (buy = confirm, again = undo), navFor, beginPlay
+     8  input             state-dependent keyboard handling
+     9  update            physics, effects, stuck-ball rule, scoring (point)
+    10  render            draw() and everything it calls
+    11  shop & panels     overlay/panel/drawShop/drawTree/drawGlobals + pause bar
+    12  debug panel       type-'debug' cheat buffer (CODES/feedType) + DOM dev
+                          panel: state jumps, live tuning, WP-direct grid editor
+    13  loop & init       rAF loop, hold-R restart, boot sequence
+   ============================================================================ */
+const cv=document.getElementById('c'),cx=cv.getContext('2d'),W=1280,H=720;
+const WIN=12,PW=14,BASE_H=110,BASE_SPD=480,BR=10;
+/* SERVE_SPD / MAX_SPD / ACC are let-bound: the debug panel (type "debug")
+   rewrites them live; reset() deliberately does NOT restore them. */
+let SERVE_SPD=400,MAX_SPD=1800,ACC=1.045;const G=80/3;
+/* v0.2.4 speed rework: the per-hit multiplier EASES with ball speed — flat ACC up
+   to 830, linear down to ACC-0.025 at 1200, linear down to ACC-0.035 at 1400,
+   flat beyond (defaults: 1.045 -> 1.02 -> 1.01). Lingering: a new round serves
+   at lastSpd*0.66 floored at 400; the first serve of a match uses SERVE_SPD. */
+const accAt=s=>s<=830?ACC:s<=1200?ACC-(s-830)/370*0.025:s<=1400?ACC-0.025-(s-1200)/200*0.01:ACC-0.035;
+
+/* ---------- audio ----------
+   Everything is synthesised with WebAudio at runtime (no audio files).
+   beep(freq, dur, type, vol, freq2, pan) = oscillator, optional exponential
+   pitch sweep to freq2; pan (-1..1) goes through a StereoPannerNode when
+   `stereo` is on — paddle/wall hits are panned by the ball's x (left hit ->
+   left speaker). EVERYTHING routes through one master gain (`vol`, driven by
+   the pause-bar VOL slider). sWhip() = white-noise burst through a 700 Hz
+   highpass plus a falling 2600->160 Hz saw: the whip crack of the re-serve.
+   M toggles `muted`; the context pre-unlocks on the first keydown/pointer-
+   down so the first hit of a round never lags. */
+let AC=null,muted=false,master=null,vol=0.8,stereo=true;
+function ac(){if(!AC){AC=new (window.AudioContext||window.webkitAudioContext)();master=AC.createGain();master.gain.value=vol;master.connect(AC.destination)}if(AC.state==='suspended')AC.resume();return AC}
+/* pre-unlock the context on the first user gesture — fixes the delayed first
+   paddle-hit sound (a suspended context created mid-sound swallows the onset) */
+function unlockAudio(){try{if(!AC||AC.state!=='running')ac()}catch(_){}}
+window.addEventListener('keydown',unlockAudio);window.addEventListener('pointerdown',unlockAudio);
+function beep(f,d,type,v,f2,pan){if(muted)return;try{const a=ac(),t=a.currentTime,o=a.createOscillator(),g=a.createGain();
+o.type=type||'square';o.frequency.setValueAtTime(f,t);if(f2)o.frequency.exponentialRampToValueAtTime(f2,t+d);
+g.gain.setValueAtTime(v||0.12,t);g.gain.exponentialRampToValueAtTime(0.001,t+d);
+o.connect(g);
+if(pan&&stereo&&a.createStereoPanner){const p=a.createStereoPanner();p.pan.value=pan;g.connect(p);p.connect(master)}else g.connect(master);
+o.start(t);o.stop(t+d)}catch(e){}}
+const sPaddle=(s,pan=0)=>beep(300+s*0.35,0.07,'square',0.12,0,pan);
+const sWall=(pan=0)=>beep(160,0.06,'triangle',0.12,0,pan);
+const sSell=()=>beep(330,0.09,'square',0.1,196);
+const sScore=w=>{beep(w?520:330,0.12,'square',0.12,w?780:200);setTimeout(()=>beep(w?780:200,0.16,'square',0.1),110)};
+const sBuy=()=>{beep(880,0.07,'square',0.1);setTimeout(()=>beep(1318,0.11,'square',0.1),70)};
+const sDeny=()=>beep(110,0.16,'sawtooth',0.1);
+const sWin=()=>[523,659,784,1046].forEach((f,i)=>setTimeout(()=>beep(f,0.18,'square',0.12),i*130));
+
+/* ---------- skills & global effects ----------
+   BRANCHES: 5 shop columns x 2 tiers (effects applied in paddleH/paddleSpd/
+   update). GLOBALS: 5 effects the point WINNER buys; each activation lasts 3
+   scored points and they stack — hasG(i) tests whether effect i is active.
+   Currencies: losers earn `sp` (skills), winners earn `gsp` (effects).
+   See header docs [4] for the full tables. */
+const BRANCHES=[ /* sd = the short two-line description drawn under each column */
+ {name:'SPEED',tiers:['Swift I','Swift II'],sd:['+20%','your speed']},
+ {name:'SIZE', tiers:['Guard I','Guard II'],sd:['+30px','your height']},
+ {name:'CHILL',tiers:['Chill I','Chill II'],sd:['-8%','foe speed']},
+ {name:'SPIN', tiers:['Curve I','Curve II'],sd:['curves','your shots']},
+ {name:'HEX',  tiers:['Hex I','Hex II'],sd:['-15px','foe height']}];
+const GLOBALS=[
+ {name:'GIANT BALL',  desc:'the ball is a beach ball'},
+ {name:'MOON GRAVITY',desc:'the ball falls \u2014 sometimes UP'},
+ {name:'GHOST PADDLES',desc:'25% each second: both vanish'},
+ {name:'WARPED DIMENSION',desc:'the ball rides the bent mesh'},
+ {name:'ANARCHY',     desc:'the ball goes absolutely insane'}];
+
+/* ---------- state ----------
+   state: 'menu' (title + slingshot lab) | 'play' | 'shop' (mandatory buys) |
+          'over' (winner screen). Transition arrows in header docs [3].
+   Timers: serveT pre-serve countdown · floatT stuck-ball freeze · hitT
+   stuck-ball deadline · shake screen-shake px · gravT/gravD moon gravity ·
+   ghostT ghost-paddle roll · rHold restart-hold progress · warpT wall clock
+   for animated tints. globAct: [{i:effectIndex, left:roundsLeft}], stacks. */
+let P1,P2,ball,state='menu',serveT=0,paused=false,shake=0,trail=[],trailAcc=0,serveDir=1,globAct=[],lastScorer=null;
+let gravT=0,gravD=1,hitT=5,lastHitter=null,warpT=0,rHold=0,floatT=0,ghostT=0,lastSpd=0;
+function hasG(i){return globAct.some(a=>a.i===i)}
+function stuckLimit(){return hasG(3)?10:5}
+function mkPlayer(x,color,name){return{x,y:H/2,h:BASE_H,color,name,score:0,sp:0,gsp:0,owned:[0,0,0,0,0],col:0,row:0,gsel:0,confirmed:false,ginv:false,lastBuy:null}}
+function reset(){
+  P1=mkPlayer(30,'#3ec6ff','P1');P2=mkPlayer(W-30-PW,'#ff9f43','P2');
+  ball={x:W/2,y:H/2,vx:0,vy:0,speed:SERVE_SPD,spin:0};
+  lastSpd=0;trail=[];paused=false;shake=0;globAct=[];lastScorer=null;floatT=0;ghostT=0;sballs=[];sdrag=null;if(menuOpen)closeMenu();
+  serveT=1.2;serveDir=Math.random()<.5?-1:1;state='play';
+}
+function ballR(){return hasG(0)?30:10}
+function serve(){
+  const fc=flatCenter();ball.x=fc[0];ball.y=fc[1];ball.spin=0;gravT=0;gravD=1;
+  /* lingering speed: last round's final ball speed *0.66 (floor 400); a fresh
+     match (lastSpd=0) serves at SERVE_SPD */
+  ball.speed=lastSpd?Math.max(400,lastSpd*0.66):SERVE_SPD;
+  const ang=(Math.random()*0.7-0.35);
+  ball.vx=Math.cos(ang)*ball.speed*serveDir;ball.vy=Math.sin(ang)*ball.speed;
+  trail=[];hitT=stuckLimit();floatT=0;lastHitter=null;
+}
+/* no paddle contact for stuckLimit() seconds AND the ball still on the last
+   hitter's own half: it freezes mid-screen, then whips back at the player
+   responsible as a TURBO (speed*1.25, capped — never slower than it stalled) */
+function stuckServe(){
+  const dir=lastHitter===P1?-1:lastHitter===P2?1:(Math.random()<.5?-1:1);
+  const fc=flatCenter();ball.x=fc[0];ball.y=fc[1];ball.spin=0;
+  ball.speed=Math.min(ball.speed*1.25,MAX_SPD);
+  const ang=Math.random()*0.5-0.25;
+  ball.vx=Math.cos(ang)*ball.speed*dir;ball.vy=Math.sin(ang)*ball.speed;
+  trail=[];hitT=stuckLimit();lastHitter=null;shake=Math.max(shake,10);sWhip();
+}
+/* ---------- whip-crack re-serve sound ---------- */
+function sWhip(){if(muted)return;try{const a=ac(),t=a.currentTime;
+  const len=Math.floor(a.sampleRate*0.14),buf=a.createBuffer(1,len,a.sampleRate),d=buf.getChannelData(0);
+  for(let i=0;i<len;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/len,1.6);
+  const n=a.createBufferSource();n.buffer=buf;
+  const f=a.createBiquadFilter();f.type='highpass';f.frequency.value=700;
+  const g=a.createGain();g.gain.setValueAtTime(0.6,t);g.gain.exponentialRampToValueAtTime(0.001,t+0.14);
+  n.connect(f);f.connect(g);g.connect(master);n.start(t);
+  const o=a.createOscillator(),g2=a.createGain();o.type='sawtooth';
+  o.frequency.setValueAtTime(2600,t);o.frequency.exponentialRampToValueAtTime(160,t+0.1);
+  g2.gain.setValueAtTime(0.35,t);g2.gain.exponentialRampToValueAtTime(0.001,t+0.11);
+  o.connect(g2);g2.connect(master);o.start(t);o.stop(t+0.13)}catch(e){}}
+
+/* ---------- Warped Dimension — grid infrastructure (ported from warped-grid.html) ----------
+   A grid pushed around by a field of hills. Every hill is a Gaussian displacement
+       D(p) = e^(-r2*inv) * ( k*rx - tw*ry ,  k*ry + tw*rx )
+   around its centre — bulge k pushes radially, twist tw swirls — truncated at 4 sigma.
+   The full map is W(p) = p + sum_q D_q(p). Hills are placed best-of-K candidates
+   ("keep hills apart" = spread) and replicated through a symmetry group about the canvas
+   centre; the twist flips sign with det(M), so mirrored copies swirl the opposite way.
+   Base-grid offsets (n-C/2)/C are themselves symmetric about the centre and every hill
+   has a symmetry partner, so the WHOLE picture — mesh, ball, paddles — is exactly
+   symmetric: both players face the same mirrored world.
+   The ball lives in the flat (unwarped) plane and flies straight lines; the warp is the
+   lens that bends it on screen — exactly the reference's slingshot, so the ball rides
+   every fold of the mesh. The mesh is rasterised once into an offscreen canvas
+   (gridCv) and blitted per frame; the lens itself stays analytic. */
+const HH=9/16;
+const $=q=>document.querySelector(q);
+const sl=(id,l,min,max,step,v,u='')=>`<label class="r"><span>${l}</span><output id="o_${id}"></output><input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${v}" data-u="${u}"></label>`;
+function hashSeed(s){let h=1779033703^s.length;for(let i=0;i<s.length;i++){h=Math.imul(h^s.charCodeAt(i),3432918353);h=h<<13|h>>>19}
+  h=Math.imul(h^h>>>16,2246822507);h=Math.imul(h^h>>>13,3266489909);return(h^h>>>16)>>>0}
+function mulberry(a){return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function group(mode,n){
+  const I=[1,0,0,1],fx=[-1,0,0,1],fy=[1,0,0,-1],sw=[0,1,1,0],nsw=[0,-1,-1,0],neg=[-1,0,0,-1];
+  switch(mode){
+    case 'pt':return[I,neg]; case 'h':return[I,fx]; case 'v':return[I,fy]; case 'hv':return[I,fx,fy,neg];
+    case 'd':return[I,sw]; case 'dd':return[I,sw,nsw,neg];
+    case 'rot':case 'kal':{const g=[];for(let k=0;k<n;k++){const t=2*Math.PI*k/n,c=Math.cos(t),s=Math.sin(t);
+      g.push([c,-s,s,c]); if(mode==='kal')g.push([c,s,s,-c]);}return g}
+    default:return[I];
+  }
+}
+const refl=v=>{v=((v%2)+2)%2;return v>1?2-v:v};
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+let WP={seed:'warp',mirror:'h',n:6,cells:48,lw:1,count:28,spread:60,str:62,twist:0,pinch:0,smin:1,smax:30,mean:12,var:55,bias:0,show:false,ballc:'#ff3d6e',trail:true,aim:true,power:5,bsize:10};
+let HG=new Float64Array(0),gsizes=[],gcenters=[];
+const gridCv=document.createElement('canvas');gridCv.width=W;gridCv.height=H;
+/* device-pixel rendering: the backing stores follow display size x
+   devicePixelRatio (capped at 2560x1440) so text and mesh stay crisp on
+   hi-DPI screens, window resizes and fullscreen. Game logic keeps using
+   logical 1280x720 coordinates; draw() applies RS. */
+let RS=1;
+function fitCanvas(){
+  const dpr=window.devicePixelRatio||1,fs=!!document.fullscreenElement;
+  const aw=innerWidth*(fs?1:.97),ah=innerHeight*(fs?1:.95);
+  /* integer CSS box: at dpr 1 the backing store then maps 1:1 to screen
+     pixels (zero browser resampling = no blur); the backing height is
+     derived from the ROUNDED width so RS stays consistent on both axes */
+  const cw=Math.max(480,Math.floor(Math.min(aw,ah*W/H))),ch=Math.round(cw*H/W);
+  cv.style.width=cw+'px';cv.style.height=ch+'px';
+  const s=Math.min(cw*dpr/W,2560/W,1440/H);
+  cv.width=Math.round(W*s);cv.height=Math.round(cv.width*H/W);
+  gridCv.width=cv.width;gridCv.height=cv.height;
+  RS=cv.width/W;
+  cx.imageSmoothingQuality='high';
+  drawGridCv();
+}
+const JJ=[0,0,1,0,0,1];
+function warpJ(x,y,out){
+  let dx=0,dy=0,a=1,b=0,c=0,d=1;
+  for(let q=0;q<HG.length;q+=7){
+    const rx=x-HG[q],ry=y-HG[q+1],r2=rx*rx+ry*ry;
+    if(r2>HG[q+5])continue;
+    const inv=HG[q+2],k=HG[q+3],tw=HG[q+4],e=Math.exp(-r2*inv);
+    const ux=k*rx-tw*ry,uy=k*ry+tw*rx,gx=-2*inv*rx*e,gy=-2*inv*ry*e;
+    dx+=e*ux;dy+=e*uy;
+    a+=e*k+gx*ux;b+=-e*tw+gy*ux;c+=e*tw+gx*uy;d+=e*k+gy*uy;
+  }
+  out[0]=x+dx;out[1]=y+dy;out[2]=a;out[3]=b;out[4]=c;out[5]=d;
+}
+const warp=(x,y)=>{warpJ(x,y,JJ);return[JJ[0],JJ[1]]};
+function invert(tx,ty,gx,gy){
+  let x=gx,y=gy;
+  for(let it=0;it<40;it++){
+    warpJ(x,y,JJ);const ex=tx-JJ[0],ey=ty-JJ[1];
+    if(ex*ex+ey*ey<1e-12)break;
+    const det=JJ[2]*JJ[5]-JJ[3]*JJ[4];let sx,sy;
+    if(Math.abs(det)>1e-3){sx=(JJ[5]*ex-JJ[3]*ey)/det;sy=(-JJ[4]*ex+JJ[2]*ey)/det}else{sx=ex*.5;sy=ey*.5}
+    const L=Math.hypot(sx,sy);if(L>.05){sx*=.05/L;sy*=.05/L}
+    x+=sx;y+=sy;
+  }
+  return[x,y];
+}
+const warpPx=(x,y)=>{const w=warp(x/W,y/W);return[w[0]*W,w[1]*W]};
+const warpOn=()=>hasG(3)||state==='menu'||dbg.forceWarp;
+function flatCenter(){
+  if(!warpOn())return[W/2,H/2];
+  const c=invert(0.5,HH/2,0.5,HH/2);return[c[0]*W,c[1]*W];
+}
+function projBall(){const w=warpOn()?warpPx(ball.x,ball.y):[ball.x,ball.y];ball.sx=w[0];ball.sy=w[1]}
+function drawPaddleW(p,alpha){
+  if(alpha<=0)return;
+  cx.globalAlpha=alpha;cx.shadowColor=p.color;cx.strokeStyle=p.color;
+  cx.lineWidth=PW;cx.lineCap='round';cx.lineJoin='round';
+  cx.beginPath();
+  const n=8,x=p.x+PW/2,y0=p.y+PW/2,y1=p.y+p.h-PW/2;
+  for(let i=0;i<=n;i++){const w=warpPx(x,y0+(y1-y0)*i/n);i?cx.lineTo(w[0],w[1]):cx.moveTo(w[0],w[1])}
+  cx.stroke();cx.globalAlpha=1;
+}
+function lapRoll(a,b){ /* Laplace sampler: sharp peak at the centre, exponential tails, clamped */
+  const c=(a+b)/2,sc=(b-a)/6,u=Math.random()*2-1;
+  return clamp(c-sc*Math.sign(u)*Math.log(1-Math.abs(u)+1e-12),a,b);
+}
+function rollWarpGrid(){ /* one Laplacian roll per warped round (constants stay put) */
+  WP.seed=String(1+Math.floor(Math.random()*69));
+  WP.mirror=Math.random()<.5?'pt':'h';
+  WP.count=Math.round(lapRoll(5,20));
+  WP.spread=Math.round(lapRoll(10,30));
+  WP.str=Math.round(lapRoll(50,100));
+  WP.twist=Math.round(lapRoll(15,45));
+  WP.var=Math.round(lapRoll(15,45));
+  WP.mean=Math.round(lapRoll(10,20));
+  WP.bias=Math.round(lapRoll(-10,10));
+  buildGrid();syncMenu();if(dbgOn)syncDbgGrid();
+}
+function buildGrid(){
+  /* consumes WP AS-IS: readParams() belongs to the menu wiring (schedule /
+     syncMenu) only — calling it here clobbers rollWarpGrid()'s per-round
+     rolls with stale DOM values (v0.2 bug: mirror fell back to 'none',
+     killing the in-game grid symmetry). */
+  const rng=mulberry(hashSeed(WP.seed));
+  const lo=Math.min(WP.smin,WP.smax)/100,hi=Math.max(WP.smin,WP.smax)/100,range=hi-lo;
+  const mean=clamp(WP.mean/100,lo,hi),sd=WP.var/100*0.5,expo=Math.pow(4,-WP.bias/100);
+  const grp=group(WP.mirror,WP.n);
+  const rng2=mulberry(hashSeed(WP.seed)^0x9e3779b9),K=1+Math.round(WP.spread/100*39);
+  HG=new Float64Array(WP.count*grp.length*7);gsizes=[];gcenters=[];
+  let o=0;
+  for(let i=0;i<WP.count;i++){
+    const x=rng(),y=rng()*HH,u1=rng(),u2=rng(),us=rng(),ut=rng();
+    const z=Math.sqrt(-2*Math.log(u1||1e-9))*Math.cos(2*Math.PI*u2);
+    let t=range<1e-6?0.5:refl((mean-lo)/range+z*sd);
+    t=Math.pow(t,expo);
+    const size=lo+t*range,sg=size/2;
+    const k=(us<WP.pinch/100?-1:1)*WP.str/100,tw=(ut<.5?-1:1)*WP.twist/100;
+    gsizes.push(size);
+    const extra=[];for(let q=0;q<78;q++)extra.push(rng2());
+    let bx=x,by=y,best=-1;
+    for(let q=0;q<K;q++){
+      const X=q?extra[2*q-2]:x,Y=q?extra[2*q-1]*HH:y;let sc2=Infinity;
+      for(let j=0;j<gcenters.length;j+=3){const dd=Math.hypot(X-gcenters[j],Y-gcenters[j+1])/(size+gcenters[j+2]);if(dd<sc2)sc2=dd}
+      for(let gi=1;gi<grp.length;gi++){const m=grp[gi],ox=X-.5,oy=Y-HH/2;
+        const dd=Math.hypot(X-(.5+m[0]*ox+m[1]*oy),Y-(HH/2+m[2]*ox+m[3]*oy))/(2*size);if(dd<sc2)sc2=dd}
+      if(sc2>best){best=sc2;bx=X;by=Y}
+    }
+    for(const m of grp){
+      const a=m[0],b=m[1],c=m[2],d=m[3];
+      const px=bx-.5,py=by-HH/2,qx=.5+a*px+b*py,qy=HH/2+c*px+d*py,det=a*d-b*c;
+      HG[o]=qx;HG[o+1]=qy;HG[o+2]=1/(2*sg*sg);HG[o+3]=k;HG[o+4]=tw*det;HG[o+5]=16*sg*sg;HG[o+6]=size;o+=7;
+      gcenters.push(qx,qy,size);
+    }
+  }
+  drawGridCv();
+}
+function drawGridCv(){ /* rasterise the warped mesh ONCE into the offscreen canvas, at device resolution */
+  const g=gridCv.getContext('2d'),gs=gridCv.width/W;
+  g.setTransform(gs,0,0,gs,0,0);
+  g.clearRect(0,0,W,H);
+  g.lineJoin='round';g.lineCap='round';
+  g.beginPath();
+  const C=WP.cells,ext=0.35;
+  for(let dir=0;dir<2;dir++){
+    const half=dir?.5:HH/2,span=(dir?HH:1)+2*ext,M=Math.round(span*240);
+    const n0=Math.floor(C*(-ext-half)+C/2),n1=Math.ceil(C*(half+ext)+C/2);
+    for(let n=n0;n<=n1;n++){
+      const f=half+(n-C/2)/C;
+      for(let j=0;j<=M;j++){
+        const x=dir?f:-ext+span*j/M,y=dir?-ext+span*j/M:f;
+        let dx=0,dy=0;
+        for(let q=0;q<HG.length;q+=7){
+          const rx=x-HG[q],ry=y-HG[q+1],r2=rx*rx+ry*ry;
+          if(r2>HG[q+5])continue;
+          const e=Math.exp(-r2*HG[q+2]);
+          dx+=e*(HG[q+3]*rx-HG[q+4]*ry);dy+=e*(HG[q+3]*ry+HG[q+4]*rx);
+        }
+        const X=(x+dx)*W,Y=(y+dy)*W;
+        j?g.lineTo(X,Y):g.moveTo(X,Y);
+      }
+    }
+  }
+  /* two passes: a wide faint glow, then the core line snapped to WHOLE
+     device pixels (never smeared across px) and brighter than before */
+  g.strokeStyle='rgba(110,145,255,.09)';g.lineWidth=3.5/gs;g.stroke();
+  g.strokeStyle='rgba(150,180,255,.30)';g.lineWidth=Math.max(1,Math.round(WP.lw*gs))/gs;g.stroke();
+  if(WP.show){
+    g.strokeStyle='rgba(255,77,109,.55)';g.lineWidth=Math.max(1,W/700);g.beginPath();
+    for(let i=0;i<gcenters.length;i+=3){g.moveTo((gcenters[i]+gcenters[i+2])*W,gcenters[i+1]*W);g.arc(gcenters[i]*W,gcenters[i+1]*W,gcenters[i+2]*W,0,6.2832)}
+    g.stroke();
+  }
+}
+/* --- slingshot: balls fly in straight lines through the UNWARPED plane; the warp is the
+   lens that bends them on screen, so they ride every fold of the mesh (as in the reference) --- */
+let sballs=[],sdrag=null;
+const pos=e=>{const r=cv.getBoundingClientRect();return[(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height*HH]};
+cv.addEventListener('pointerdown',e=>{
+  if(state!=='menu'||e.button)return;
+  cv.setPointerCapture(e.pointerId);
+  const p=pos(e),f=invert(p[0],p[1],p[0],p[1]);
+  sdrag={sx:p[0],sy:p[1],sfx:f[0],sfy:f[1],x:p[0],y:p[1],fx:f[0],fy:f[1]};
+});
+cv.addEventListener('pointermove',e=>{
+  if(!sdrag)return;const p=pos(e),f=invert(p[0],p[1],sdrag.fx,sdrag.fy);
+  sdrag.x=p[0];sdrag.y=p[1];sdrag.fx=f[0];sdrag.fy=f[1];
+});
+const srel=e=>{
+  if(!sdrag)return;const d=sdrag;sdrag=null;
+  const vx=d.sfx-d.fx,vy=d.sfy-d.fy;
+  if(e.type==='pointerup'&&Math.hypot(vx,vy)>.01)
+    sballs.push({fx:d.fx,fy:d.fy,vx:vx*WP.power,vy:vy*WP.power,x:d.x,y:d.y,trail:[],age:0});
+};
+cv.addEventListener('pointerup',srel);cv.addEventListener('pointercancel',srel);
+function stepSballs(dt){
+  for(const b of sballs){
+    b.fx+=b.vx*dt;b.fy+=b.vy*dt;b.age+=dt;
+    const w=warp(b.fx,b.fy);b.x=w[0];b.y=w[1];
+    const T=b.trail,l=T[T.length-1];
+    if(!l||Math.hypot(b.x-l[0],b.y-l[1])>.002){T.push([b.x,b.y]);if(T.length>140)T.shift()}
+  }
+  sballs=sballs.filter(b=>b.age<40&&b.fx>-.6&&b.fx<1.6&&b.fy>-.6&&b.fy<HH+.6);
+}
+function drawSlingshot(){
+  cx.lineCap='round';cx.lineJoin='round';
+  if(WP.trail)for(const b of sballs){
+    const T=b.trail,n=T.length;cx.strokeStyle=WP.ballc;
+    for(let i=1;i<n;i++){cx.globalAlpha=i/n*.75;cx.lineWidth=WP.bsize*(.2+.8*i/n);
+      cx.beginPath();cx.moveTo(T[i-1][0]*W,T[i-1][1]*W);cx.lineTo(T[i][0]*W,T[i][1]*W);cx.stroke()}
+  }
+  cx.globalAlpha=1;
+  const dot=(x,y)=>{cx.fillStyle=WP.ballc;cx.strokeStyle='rgba(10,12,20,.85)';cx.lineWidth=2;
+    cx.beginPath();cx.arc(x*W,y*W,WP.bsize,0,6.2832);cx.fill();cx.stroke()};
+  if(sdrag){
+    const ex=sdrag.sfx-sdrag.fx,ey=sdrag.sfy-sdrag.fy,dl=Math.hypot(ex,ey);
+    cx.strokeStyle=WP.ballc;
+    if(WP.aim&&dl>.005){
+      cx.setLineDash([6,8]);cx.globalAlpha=.8;cx.lineWidth=2;cx.beginPath();
+      for(let i=0;i<=70;i++){const t=1.4*i/70/dl,w=warp(sdrag.fx+ex*t,sdrag.fy+ey*t);i?cx.lineTo(w[0]*W,w[1]*W):cx.moveTo(w[0]*W,w[1]*W)}
+      cx.stroke();cx.setLineDash([]);cx.globalAlpha=1;
+    }
+    cx.lineWidth=2.5;cx.beginPath();cx.moveTo(sdrag.sx*W,sdrag.sy*W);cx.lineTo(sdrag.x*W,sdrag.y*W);cx.stroke();
+    cx.beginPath();cx.arc(sdrag.sx*W,sdrag.sy*W,5,0,6.2832);cx.stroke();
+    dot(sdrag.x,sdrag.y);
+  }
+  for(const b of sballs)dot(b.x,b.y);
+}
+/* ---------- grid lab menu (DOM) ----------
+   The template below is the only HTML this game generates; it mirrors the menu
+   of the reference file warped-grid.html: seed & mirroring, grid, slingshot
+   (#ballui), warps, and the hill-size distribution with a live histogram.
+   WP is the single source of truth: sliders push DOM -> WP through
+   readParams(), debounced by schedule() (one buildGrid per animation frame);
+   rollWarpGrid() pushes WP -> DOM through syncMenu(). The #ballui controls
+   are visual-only and update instantly (readParams without a rebuild).
+   Shown on the title screen only; Esc or ✕ closes; the loop auto-closes it
+   whenever the game leaves 'menu'. */
+const gearEl=document.getElementById('gear'),menuEl=document.getElementById('menu');
+let menuOpen=false;
+function openMenu(){menuOpen=true;menuEl.style.display='block';gearEl.classList.add('open')}
+function closeMenu(){menuOpen=false;menuEl.style.display='none';gearEl.classList.remove('open')}
+menuEl.innerHTML=`
+<button id="mclose" title="Close">✕</button>
+<p class="sub">A grid pushed around by a field of hills. Drag on the canvas to slingshot.</p>
+<h2>Seed &amp; mirroring</h2>
+<div class="f"><span>Seed</span><input type="text" id="seed" value="warp" spellcheck="false"><button id="rnd" title="New random seed">Random</button></div>
+<div class="f"><span>Mirror</span><select id="mirror">
+<option value="none">None</option>
+<option value="h">Left ↔ right</option>
+<option value="v">Top ↔ bottom</option>
+<option value="hv">Both axes (4 quadrants)</option>
+<option value="pt">Point symmetry (180° rotation)</option>
+<option value="d">Diagonal</option>
+<option value="dd">Both diagonals</option>
+<option value="kal">Kaleidoscope (n mirror lines)</option>
+<option value="rot">Rotational, no mirror (n-fold)</option>
+</select></div>
+<div id="nrow">${sl('n','Mirror lines / fold',2,16,1,6)}</div>
+<h2>Grid</h2>
+${sl('cells','Cells across',4,100,1,48)}
+${sl('lw','Line width',0.2,5,0.1,1)}
+<div id="ballui"><h2>Slingshot</h2>
+<p class="sub" style="margin:0">Press on the grid, drag back and release. The ball moves in a straight line through the <em>unwarped</em> grid, so on screen it follows every fold.</p>
+${sl('power','Launch power',1,15,0.5,5)}
+${sl('bsize','Ball size',3,30,1,10)}
+<div class="f"><span>Ball</span><input type="color" id="ballc" value="#ff3d6e"></div>
+<label class="chk"><input type="checkbox" id="trail" checked> Trail</label>
+<label class="chk"><input type="checkbox" id="aim" checked> Aim guide</label>
+<div class="btns" style="margin-top:8px"><button id="clr">Clear balls</button></div></div>
+<h2>Warps</h2>
+${sl('count','Number of hills',1,120,1,28)}
+${sl('spread','Keep hills apart',0,100,1,60,'%')}
+${sl('str','Strength',0,130,1,62,'%')}
+${sl('pinch','Pinch instead of bulge',0,100,1,0,'%')}
+${sl('twist','Twist',0,100,1,0,'%')}
+<label class="chk"><input type="checkbox" id="show"> Show hill outlines</label>
+<h2>Hill size</h2>
+<p class="sub" style="margin:0">Sizes are a percentage of the canvas width.</p>
+${sl('smin','Smallest',1,60,0.5,1,'%')}
+${sl('smax','Largest',2,80,0.5,30,'%')}
+${sl('mean','Average',1,80,0.5,12,'%')}
+${sl('var','Variance (0 = all equal)',0,100,1,55,'%')}
+${sl('bias','Count mode: fewer ↔ more big hills',-100,100,1,0,'')}
+<canvas id="hist" width="620" height="128"></canvas>
+<div id="stats"></div>`;
+const MIDS=[...menuEl.querySelectorAll('input[type=range]')].map(e=>e.id);
+function readParams(){
+  WP.seed=document.getElementById('seed').value;
+  WP.mirror=document.getElementById('mirror').value;
+  for(const id of MIDS)WP[id]=+document.getElementById(id).value;
+  WP.show=document.getElementById('show').checked;
+  WP.ballc=document.getElementById('ballc').value;
+  WP.trail=document.getElementById('trail').checked;
+  WP.aim=document.getElementById('aim').checked;
+  for(const id of MIDS){const o=document.getElementById('o_'+id),e=document.getElementById(id);
+    if(o)o.textContent=(id==='bias'&&WP[id]>0?'+':'')+e.value+e.dataset.u}
+  document.getElementById('nrow').style.display=(WP.mirror==='kal'||WP.mirror==='rot')?'':'none';
+}
+let pending=false;
+function schedule(){if(pending)return;pending=true;requestAnimationFrame(()=>{pending=false;readParams();buildGrid();drawHist()})}
+menuEl.querySelectorAll('input,select').forEach(el=>el.addEventListener('input',el.closest('#ballui')?readParams:schedule));
+document.getElementById('rnd').addEventListener('click',()=>{document.getElementById('seed').value=Math.random().toString(36).slice(2,8);schedule()});
+document.getElementById('clr').addEventListener('click',()=>{sballs=[]});
+document.getElementById('mclose').addEventListener('click',closeMenu);
+gearEl.addEventListener('click',()=>{menuOpen?closeMenu():openMenu()});
+function syncMenu(){
+  document.getElementById('seed').value=WP.seed;
+  document.getElementById('mirror').value=WP.mirror;
+  for(const id of MIDS)document.getElementById(id).value=WP[id];
+  readParams();drawHist();
+}
+function drawHist(){
+  const c=document.getElementById('hist'),g=c.getContext('2d'),Wd=c.width,Hh=c.height,B=20;
+  const lo=Math.min(WP.smin,WP.smax)/100,hi=Math.max(WP.smin,WP.smax)/100,bins=new Array(B).fill(0);
+  for(const s of gsizes)bins[Math.min(B-1,Math.floor((s-lo)/((hi-lo)||1)*B))]++;
+  const mx=Math.max(1,...bins);g.clearRect(0,0,Wd,Hh);
+  g.fillStyle='#5f7bff';
+  bins.forEach((n,i)=>{const h=n/mx*(Hh-6);g.fillRect(i*Wd/B+2,Hh-h,Wd/B-4,Math.max(h,n?3:1))});
+  const stats=document.getElementById('stats');
+  if(!gsizes.length){stats.textContent='no hills';return}
+  const mean=gsizes.reduce((a,b)=>a+b,0)/gsizes.length;
+  stats.textContent=`${gsizes.length} hills · actual average ${(mean*100).toFixed(1)}% · smallest ${(Math.min(...gsizes)*100).toFixed(1)}% · largest ${(Math.max(...gsizes)*100).toFixed(1)}%`;
+}
+
+/* ---------- paddleH/spd: skill effects as pure functions ----------
+   SIZE adds +30px height per tier; HEX removes 15px from the OPPONENT per
+   tier (floor 50); SPEED adds +20% own speed; CHILL removes 8% of the
+   OPPONENT's speed. */
+function paddleH(p,opp){return Math.max(50,BASE_H+30*p.owned[1]-15*opp.owned[4])}
+function paddleSpd(p,opp){return BASE_SPD*(1+0.2*p.owned[0])*(1-0.08*opp.owned[2])}
+
+/* ---------- shop logic ---------- */
+/* the point winner picks a global effect; the point loser buys skills.
+   buying IS the confirmation - once a player bought, the round starts as soon as the other one did too.
+   v0.2.4: pressing the buy key AGAIN while confirmed (and the round has not started)
+   SELLS/UNDOSes that purchase: refund + revert, sSell() — the same button as buying. */
+function buyFor(p){
+  if(p.confirmed){ /* buy key again = undo the purchase just made (round not started yet) */
+    const b=p.lastBuy;
+    if(!b){sDeny();return}
+    p.lastBuy=null;p.confirmed=false;
+    if(b.k==='s'){p.owned[b.b]--;p.sp++}
+    else{
+      p.gsp++;
+      if(b.ex){const j=globAct.findIndex(a=>a.i===b.i);if(j>=0)globAct[j]=b.ex;else globAct.push(b.ex)}
+      else globAct=globAct.filter(a=>a.i!==b.i);
+    }
+    sSell();return;
+  }
+  if(p===lastScorer){
+    if(p.gsp>=1){p.gsp--;const ex=globAct.find(a=>a.i===p.gsel);p.lastBuy={k:'g',i:p.gsel,ex:ex?{...ex}:null};if(ex)ex.left=3;else globAct.push({i:p.gsel,left:3});p.confirmed=true;sBuy()}
+    else sDeny();
+  }else{
+    const b=p.col,t=p.row;
+    if(p.owned[b]===t&&p.sp>=1){p.sp--;p.owned[b]=t+1;p.lastBuy={k:'s',b};p.confirmed=true;sBuy()}
+    else sDeny();
+  }
+  if(p.confirmed)beginPlay();
+}
+function navFor(p,dc,dr){
+  if(p===lastScorer){const d=dr||dc;if(d)p.gsel=(p.gsel+d+5)%5;return}
+  p.col=Math.max(0,Math.min(4,p.col+dc));
+  p.row=Math.max(0,Math.min(1,p.row+dr));
+}
+function beginPlay(){if(P1.confirmed&&P2.confirmed){state='play';serveT=1.4;if(hasG(3)&&!dbg.lockGrid)rollWarpGrid()}}
+
+/* ---------- input ----------
+   ONE keydown handler, routed by state:
+   - menu/over : SPACE or ENTER -> reset() (start / rematch); closes the lab.
+   - play      : SPACE toggles pause; movement keys recorded in keys{} (play alts: A/D = W/S, ←/→ = ↑/↓).
+   - shop      : navigation + buy keys per player (header docs [2]); the
+                 winner picks a global effect, the loser buys a skill.
+   Keys are ignored entirely while a grid-lab input/select is focused, so the
+   menu never steals WASD/arrows mid-game. M mutes; Esc closes the lab;
+   hold-R restart is polled in the loop, not here. */
+/* F11 -> fullscreen on the page element (flex layout keeps the arena
+   centred; fullscreenchange re-fits the backing stores via fitCanvas). */
+function toggleFullscreen(){
+  const d=document;
+  try{
+    if(d.fullscreenElement||d.webkitFullscreenElement)(d.exitFullscreen||d.webkitExitFullscreen).call(d);
+    else{const el=d.documentElement;(el.requestFullscreen||el.webkitRequestFullscreen).call(el)}
+  }catch(_){}
+}
+const keys={};
+window.addEventListener('keydown',e=>{
+  if(e.key==='F11'){e.preventDefault();toggleFullscreen();return}
+  const tg=e.target;
+  if(tg&&(tg.tagName==='INPUT'||tg.tagName==='SELECT'||tg.tagName==='TEXTAREA'))return;
+  const k=e.key.toLowerCase();
+  if(['arrowup','arrowdown','arrowleft','arrowright',' ','/'].includes(k))e.preventDefault();
+  if(k==='escape'){if(dbgOn){closeDebug();return}if(menuOpen){closeMenu();return}}
+  if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&k.length===1&&k>='a'&&k<='z')feedType(k);
+  if(k==='r')keys['r']=true;
+  if(k==='m'){muted=!muted;return}
+  if(state!=='play'&&state!=='shop'){if(menuOpen)closeMenu();if(e.key===' '||e.key==='Enter')reset();return}
+  if(state==='shop'){
+    if(k==='e')buyFor(P1);
+    if(e.key==='Enter'||e.code==='ControlRight')buyFor(P2);
+    if(k==='a')navFor(P1,-1,0); if(k==='d')navFor(P1,1,0);
+    if(k==='w')navFor(P1,0,-1); if(k==='s')navFor(P1,0,1);
+    if(e.key==='ArrowLeft')navFor(P2,-1,0); if(e.key==='ArrowRight')navFor(P2,1,0);
+    if(e.key==='ArrowUp')navFor(P2,0,-1);   if(e.key==='ArrowDown')navFor(P2,0,1);
+    return;
+  }
+  if(k===' '){paused=!paused;return}
+  keys[k]=true;
+});
+window.addEventListener('keyup',e=>{keys[e.key.toLowerCase()]=false});
+
+/* ---------- update ----------
+   Called once per frame with dt clamped to 50 ms. Order matters:
+   1. serve countdown (serveT),  2. paddle movement — skills applied via
+   paddleH/paddleSpd,  3. ball in 2 substeps: wall bounces, paddle bounce
+   (deflection up to 60 deg from the hit offset, speed *= accAt(speed) capped at
+   MAX_SPD, SPIN skill adds curve via ball.spin),  4. per-effect forces
+   (moon gravity, shared ghost roll, anarchy),  5. stuck-ball timer -> 2 s
+   float at the true centre -> stuckServe(),  6. project ball to screen
+   (projBall), sample the trail at a fixed 60 Hz of game time (capped by
+   dbg.trail, truncated with splice), score detection -> point().
+   ALL coordinates in this function are FLAT (unwarped) — see warp docs [5]. */
+function update(dt){
+  if(state!=='play'||paused)return;
+  if(shake>0)shake=Math.max(0,shake-30*dt);
+  if(serveT>0){serveT-=dt;if(serveT<=0)serve();return}
+  for(const[p,opp,up,dn,a1,a2]of[[P1,P2,'w','s','a','d'],[P2,P1,'arrowup','arrowdown','arrowleft','arrowright']]){
+    p.h=paddleH(p,opp);
+    if(keys[up]||keys[a1])p.y-=paddleSpd(p,opp)*dt;
+    if(keys[dn]||keys[a2])p.y+=paddleSpd(p,opp)*dt;
+    p.y=Math.max(0,Math.min(H-p.h,p.y));
+  }
+  const r=ballR(),steps=Math.max(2,Math.ceil(2*dbg.ts));
+  for(let i=0;i<steps;i++){
+    ball.x+=ball.vx*dt/steps;ball.y+=ball.vy*dt/steps;
+    const pan=Math.max(-1,Math.min(1,ball.x/W*2-1)); /* stereo: hit x -> L/R speaker */
+    if(ball.y<r){ball.y=r;ball.vy=Math.abs(ball.vy);sWall(pan)}
+    if(ball.y>H-r){ball.y=H-r;ball.vy=-Math.abs(ball.vy);sWall(pan)}
+    for(const p of[P1,P2]){
+      if(ball.x-r<p.x+PW&&ball.x+r>p.x&&ball.y+r>p.y&&ball.y-r<p.y+p.h){
+        if((p===P1&&ball.vx<0)||(p===P2&&ball.vx>0)){
+          const rel=((ball.y-(p.y+p.h/2))/(p.h/2));
+          const ang=rel*Math.PI/3;
+          ball.speed=Math.min(ball.speed*accAt(ball.speed),MAX_SPD);
+          const dir=p===P1?1:-1;
+          ball.vx=Math.cos(ang)*ball.speed*dir;ball.vy=Math.sin(ang)*ball.speed;
+          ball.x=p===P1?p.x+PW+r:p.x-r;
+          ball.spin=p.owned[3]>0?p.owned[3]*(rel>=0?1:-1):0;
+          lastHitter=p;hitT=stuckLimit();sPaddle(ball.speed,pan);
+        }
+      }
+    }
+    if(dbg.wallBounce){ /* IMMORTAL: the goal walls bounce too — rallies never end */
+      if(ball.x-r<0){ball.x=r;ball.vx=Math.abs(ball.vx);sWall(pan)}
+      else if(ball.x+r>W){ball.x=W-r;ball.vx=-Math.abs(ball.vx);sWall(pan)}
+    }
+    if(ball.x<-24||ball.x>W+24)break;
+  }
+  if(ball.spin){ball.vy+=ball.spin*430*dt;ball.spin*=Math.max(0,1-1.1*dt)}
+  if(hasG(1)){
+    gravT-=dt;
+    if(gravT<=0){gravD=-gravD;gravT=1.0+Math.random()*1.8;if(gravD<0)ball.vy=Math.min(ball.vy,-140)}
+    ball.vy+=gravD*620*dt;ball.vy=Math.max(-900,Math.min(900,ball.vy));
+  }
+  if(hasG(2)){ /* ONE shared roll per second: both paddles blink out together, or neither does */
+    ghostT-=dt;
+    if(ghostT<=0){ghostT=1;const inv=Math.random()<0.25;P1.ginv=inv;P2.ginv=inv;if(inv)beep(190,0.09,'sine',0.06)}
+  }
+  if(hasG(4)){
+    ball.vy+=(Math.random()-0.5)*3600*dt;
+    if(Math.random()<0.04)ball.spin=(Math.random()-0.5)*3.2;
+    if(Math.random()<0.10)shake=Math.max(shake,7);
+  }
+  hitT-=dt;
+  /* stuck-ball rule (v0.2.4 — gated by dbg.stuck, OFF by default): at zero the whip
+     re-serve fires only while the ball is STILL ON THE LAST HITTER'S OWN HALF; once
+     it crossed the centre half-line the rally is on its way and the deadline just
+     re-arms. With dbg.stuck off the timer always re-arms and the rally continues. */
+  if(hitT<=0&&floatT<=0){
+    const own=lastHitter===P1?ball.x<W/2:lastHitter===P2?ball.x>W/2:ball.x<W/2;
+    if(dbg.stuck&&own){floatT=2;const fc=flatCenter();ball.x=fc[0];ball.y=fc[1];ball.vx=0;ball.vy=0;ball.spin=0;beep(660,0.3,'sine',0.09,440)}
+    else hitT=stuckLimit();
+  }
+  if(floatT>0){ /* the ball hangs frozen mid-screen for 2s before the whiplash re-serve */
+    floatT-=dt;const fc=flatCenter();ball.x=fc[0];ball.y=fc[1];ball.vx=0;ball.vy=0;
+    if(floatT<=0){floatT=0;stuckServe()}else return;
+  }
+  projBall();
+  /* v0.2.41 trail fix: sample at a fixed 60 Hz of GAME time (trailAcc accumulator — the
+     px length no longer depends on the display's refresh rate) and TRUNCATE to the
+     debug cap with splice. The old push-then-shift-by-one was net zero once past the
+     cap, so lowering the trail slider froze the trail at its old length forever. */
+  trailAcc+=dt;const tcap=Math.max(2,Math.round(24*dbg.trail));
+  while(trailAcc>=1/60){trailAcc-=1/60;trail.push({x:ball.sx,y:ball.sy})}
+  if(trail.length>tcap)trail.splice(0,trail.length-tcap);
+  if(ball.x<-24)point(P2,-1);
+  else if(ball.x>W+24)point(P1,1);
+}
+function point(scorer,dir){
+  const loser=scorer===P1?P2:P1;
+  scorer.score++;scorer.gsp++;loser.sp++;
+  lastSpd=ball.speed; /* lingers into the next round's serve (*0.66, floor 400) */
+  P1.lastBuy=null;P2.lastBuy=null;
+  shake=10;sScore(true);lastScorer=scorer;serveDir=dir;
+  globAct.forEach(a=>a.left--);globAct=globAct.filter(a=>a.left>0);
+  const fc=flatCenter();ball.x=fc[0];ball.y=fc[1];ball.vx=0;ball.vy=0;ball.spin=0;trail=[];P1.ginv=false;P2.ginv=false;floatT=0;
+  if(scorer.score>=WIN){state='over';sWin();return}
+  state='shop';P1.confirmed=false;P2.confirmed=false;
+  /* edge case: loser owns every skill -> nothing left to buy, auto-confirm so the round can start */
+  if(!loser.owned.some(v=>v<2))loser.confirmed=true;
+}
+
+/* ---------- render ----------
+   draw() paints the whole frame each time. Note: the ball and its trail are
+   drawn at SCREEN positions (ball.sx/sy via projBall()); paddles go through
+   drawPaddleW (warped) when warpOn(); the mesh itself is the pre-rasterised
+   gridCv blitted as one image; the dashed centre line and the score stay
+   straight (arena markers, not part of the mesh). The base transform is set
+   from RS every frame so the backing store can run at device resolution;
+   all text goes through ftext() (device-pixel-snapped origins). While the
+   gear lab is open (menuOpen) the 'menu' state draws NO overlay — full-
+   bleed grid editor, no 'Pwong' title, no dim veil. Version stamp
+   'v0.2.41' is painted bottom-right here — bump it when you change the
+   game. */
+/* pixel-snapped text: rounds the glyph origin to whole device pixels so
+   Courier New stays crisp at any render scale RS (anti-blur contract) */
+const ftext=(s,x,y)=>cx.fillText(s,Math.round(x*RS)/RS,Math.round(y*RS)/RS);
+function rr(x,y,w,h,r){cx.beginPath();cx.roundRect(x,y,w,h,r);cx.fill()}
+function draw(){
+  cx.setTransform(RS,0,0,RS,0,0);
+  cx.save();
+  if(shake>0)cx.translate((Math.random()-.5)*shake,(Math.random()-.5)*shake);
+  cx.fillStyle='#10142e';cx.fillRect(-20,-20,W+40,H+40);
+  globAct.forEach(a=>{ /* every active effect tints the arena — they stack */
+    const gi=a.i;
+    cx.fillStyle=gi===4?'rgba(255,0,170,'+(0.04+0.03*Math.sin(performance.now()/60)).toFixed(3)+')':gi===3?'rgba(64,224,208,'+(0.05+0.025*Math.sin(warpT*1.7)).toFixed(3)+')':['rgba(255,215,106,.05)','rgba(150,110,255,.06)','rgba(140,170,255,.035)'][gi];
+    cx.fillRect(-20,-20,W+40,H+40);
+  });
+  if(warpOn())cx.drawImage(gridCv,0,0,W,H);
+  else{
+    cx.strokeStyle='rgba(120,140,255,.05)';cx.lineWidth=1;
+    for(let x=G;x<W;x+=G){cx.beginPath();cx.moveTo(x,0);cx.lineTo(x,H);cx.stroke()}
+    for(let y=G;y<H;y+=G){cx.beginPath();cx.moveTo(0,y);cx.lineTo(W,y);cx.stroke()}
+  }
+  /* center line — arena marker, stays straight */
+  cx.strokeStyle='rgba(150,160,255,.3)';cx.lineWidth=4;cx.setLineDash([14,16]);
+  cx.beginPath();cx.moveTo(W/2,0);cx.lineTo(W/2,H);
+  cx.stroke();cx.setLineDash([]);
+  cx.textAlign='center';cx.fillStyle='rgba(255,255,255,.9)';cx.font='bold 72px Courier New';
+  ftext(P1.score,W/2-90,95);ftext(P2.score,W/2+90,95);
+  if(globAct.length){cx.fillStyle='#ffd76a';cx.font='bold 16px Courier New';
+    ftext('ACTIVE: '+globAct.map(a=>GLOBALS[a.i].name+' ('+a.left+')').join('  \u00b7  '),W/2,130)}
+  /* v0.2.4: the bottom hint line is now drawn ONLY while paused — see drawPauseBar() */
+  const r=ballR();
+  /* v0.2.41 trail fix: floor the dot size and opacity (k ramps 1/n -> 1 along the tail)
+     so even the 5-point tail at 0.2× reads as a visible taper instead of vanishing
+     under the ball's white glow like the old i/n-scaled 0-radius, 0-alpha head did. */
+  const tn=trail.length;
+  for(let i=0;i<tn;i++){const k=(i+1)/tn;cx.fillStyle='rgba(255,255,255,'+(0.08+0.26*k).toFixed(3)+')';cx.beginPath();cx.arc(trail[i].x,trail[i].y,r*(0.3+0.7*k),0,7);cx.fill()}
+  cx.shadowBlur=18;
+  const gh=hasG(2);
+  if(warpOn()){
+    drawPaddleW(P1,(gh&&P1.ginv)?0:1);
+    drawPaddleW(P2,(gh&&P2.ginv)?0:1);
+  }else{
+    cx.shadowColor=P1.color;cx.fillStyle=P1.color;cx.globalAlpha=(gh&&P1.ginv)?0:1;rr(P1.x,P1.y,PW,P1.h,BR);
+    cx.shadowColor=P2.color;cx.fillStyle=P2.color;cx.globalAlpha=(gh&&P2.ginv)?0:1;rr(P2.x,P2.y,PW,P2.h,BR);
+  }
+  cx.globalAlpha=1;
+  projBall();
+  cx.shadowColor='#fff';cx.shadowBlur=16;cx.fillStyle='#fff';
+  cx.beginPath();cx.arc(ball.sx,ball.sy,r,0,7);cx.fill();cx.shadowBlur=0;
+  cx.restore();
+  if(state==='play'&&serveT>0){cx.fillStyle='rgba(255,255,255,.5)';cx.font='20px Courier New';cx.textAlign='center';ftext('serving in '+Math.ceil(serveT),W/2,H/2+90)}
+  if(state==='play'&&floatT>0){cx.fillStyle='rgba(255,130,130,.85)';cx.font='bold 20px Courier New';cx.textAlign='center';ftext('RE-SERVE IN '+Math.ceil(floatT),W/2,H/2+90)}
+  if(paused&&state==='play'){overlay('PAUSED','SPACE resume · R restart');drawPauseBar()}
+  if(state==='shop')drawShop();
+  if(state==='menu'){if(!menuOpen)overlay('Pwong','first to '+WIN+' · SPACE to start · ⚙ grid lab');drawSlingshot();}
+  if(state==='over')overlay((P1.score>P2.score?P1.name+' (WASD)':P2.name+' (ARROWS)')+' WINS!',P1.score+' - '+P2.score+' \u00b7 SPACE for rematch');
+  if(rHold>0){
+    cx.fillStyle='rgba(255,215,106,.9)';cx.font='bold 15px Courier New';cx.textAlign='center';
+    ftext('HOLD R TO RESTART',W/2,H-52);
+    cx.fillStyle='rgba(255,255,255,.12)';cx.fillRect(W/2-140,H-42,280,8);
+    cx.fillStyle='#ffd76a';cx.fillRect(W/2-140,H-42,280*Math.min(1,rHold/1.2),8);
+  }
+  cx.textAlign='right';cx.fillStyle='rgba(255,255,255,.3)';cx.font='12px Courier New';
+  ftext('v0.2.41',W-10,H-8);
+}
+
+/* ---------- shop & panels ---------- */
+function overlay(title,sub){
+  cx.fillStyle='rgba(8,10,24,.78)';cx.fillRect(0,0,W,H);
+  cx.textAlign='center';cx.fillStyle='#fff';cx.font='bold 52px Courier New';
+  ftext(title,W/2,H/2-10);
+  cx.fillStyle='#aab';cx.font='20px Courier New';ftext(sub,W/2,H/2+35);
+}
+/* Pause bar (v0.2.4): the bottom hint line is drawn ONLY while paused, plus the two
+   canvas-drawn audio controls — a click-drag VOL slider (drives the master gain) and
+   a STEREO/MONO toggle. VOLB/STBB are the logical-coord hit regions shared with the
+   pointer handlers below; the menu slingshot handlers are state-guarded, no clash. */
+const VOLB={x:W-352,y:H-30,w:170,h:20},STBB={x:W-166,y:H-30,w:92,h:20};
+function drawPauseBar(){
+  cx.textAlign='center';cx.fillStyle='rgba(255,255,255,.4)';cx.font='14px Courier New';
+  ftext('FIRST TO '+WIN+'  ·  SPACE resume  ·  R restart  ·  M mute'+(muted?'D':'')+'  ·  F11 fullscreen',W/2-190,H-16);
+  cx.textAlign='right';cx.fillStyle='rgba(255,255,255,.55)';cx.font='bold 13px Courier New';
+  ftext('VOL',VOLB.x-10,H-16);
+  cx.fillStyle='rgba(255,255,255,.15)';cx.beginPath();cx.roundRect(VOLB.x,VOLB.y+6,VOLB.w,8,4);cx.fill();
+  cx.fillStyle='#6ee89a';cx.beginPath();cx.roundRect(VOLB.x,VOLB.y+6,Math.max(8,VOLB.w*vol),8,4);cx.fill();
+  cx.beginPath();cx.arc(VOLB.x+VOLB.w*vol,VOLB.y+10,9,0,7);cx.fill();
+  cx.strokeStyle='rgba(255,255,255,.35)';cx.lineWidth=1;cx.beginPath();cx.roundRect(STBB.x,STBB.y,STBB.w,STBB.h,6);cx.stroke();
+  cx.textAlign='center';cx.fillStyle=stereo?'#6ee89a':'rgba(255,255,255,.5)';cx.font='bold 12px Courier New';
+  ftext(stereo?'STEREO':'MONO',STBB.x+STBB.w/2,STBB.y+14);
+}
+function setVol(v){vol=Math.max(0,Math.min(1,v));if(master)master.gain.value=vol}
+let volDrag=false;
+const ppos=e=>{const rc=cv.getBoundingClientRect();return[(e.clientX-rc.left)*W/rc.width,(e.clientY-rc.top)*H/rc.height]};
+cv.addEventListener('pointerdown',e=>{ /* VOL slider + STEREO/MONO — only while paused in play */
+  if(state!=='play'||!paused||e.button)return;
+  const[x,y]=ppos(e);
+  if(x>=VOLB.x-12&&x<=VOLB.x+VOLB.w+12&&y>=VOLB.y-8&&y<=VOLB.y+VOLB.h+8){volDrag=true;cv.setPointerCapture(e.pointerId);setVol((x-VOLB.x)/VOLB.w)}
+  else if(x>=STBB.x&&x<=STBB.x+STBB.w&&y>=STBB.y&&y<=STBB.y+STBB.h){stereo=!stereo;beep(stereo?1046:523,0.08,'square',0.12)}
+});
+cv.addEventListener('pointermove',e=>{if(!volDrag)return;const[x]=ppos(e);setVol((x-VOLB.x)/VOLB.w)});
+cv.addEventListener('pointerup',()=>volDrag=false);cv.addEventListener('pointercancel',()=>volDrag=false);
+function panel(x,y,color){
+  const w=560,h=360;
+  cx.fillStyle='rgba(16,20,46,.97)';cx.strokeStyle=color;cx.lineWidth=2;
+  cx.beginPath();cx.roundRect(x,y,w,h,10);cx.fill();cx.stroke();
+  return w;
+}
+function drawShop(){
+  cx.fillStyle='rgba(8,10,24,.8)';cx.fillRect(0,0,W,H);
+  cx.textAlign='center';cx.fillStyle='#ffd76a';cx.font='bold 30px Courier New';
+  ftext('INTERMISSION',W/2,48);
+  cx.fillStyle='#fff';cx.font='20px Courier New';
+  ftext(lastScorer.name+' scores!',W/2,78);
+  if(P1===lastScorer)drawGlobals(P1,20,140,'W/S choose \u00b7 E buy');
+  else drawTree(P1,20,140,'E buy');
+  if(P2===lastScorer)drawGlobals(P2,W-580,140,'\u2190/\u2192 choose \u00b7 ENTER/R-CTRL buy');
+  else drawTree(P2,W-580,140,'ENTER/R-CTRL buy');
+  if(P1.confirmed!==P2.confirmed){
+    const done=P1.confirmed?P1:P2,pend=P1.confirmed?P2:P1;
+    cx.fillStyle='#6ee89a';cx.font='bold 20px Courier New';cx.textAlign='center';
+    ftext(done.name+' bought \u2014 waiting for '+pend.name+'\u2026',W/2,H-22);
+  }
+}
+function drawTree(p,x,y,hint){
+  const w=560,h=360;
+  panel(x,y,p.color);
+  cx.textAlign='center';cx.fillStyle=p.color;cx.font='bold 22px Courier New';
+  ftext(p.name+' SKILLS'+(p.confirmed?'  [BOUGHT]':''),x+w/2,y+32);
+  for(let b=0;b<5;b++){
+    const bx=x+16+b*106,ccx=bx+48,selCol=p.col===b;
+    cx.fillStyle=selCol?p.color:'rgba(255,255,255,.55)';
+    cx.font='bold 14px Courier New';ftext(BRANCHES[b].name,ccx,y+84);
+    for(let t=0;t<2;t++){
+      const by=y+96+t*80,bw=96,bh=68;
+      const owned=p.owned[b]>t,locked=p.owned[b]<t,sel=selCol&&p.row===t;
+      const afford=!locked&&p.sp>=1;
+      cx.globalAlpha=owned||locked||afford?1:0.45;
+      cx.fillStyle=owned?'rgba(60,200,120,.25)':locked?'rgba(255,255,255,.05)':'rgba(255,255,255,.12)';
+      cx.beginPath();cx.roundRect(bx,by,bw,bh,8);cx.fill();
+      if(t===1){cx.strokeStyle='rgba(255,255,255,.3)';cx.lineWidth=2;cx.beginPath();cx.moveTo(ccx,by-12);cx.lineTo(ccx,by);cx.stroke()}
+      if(sel){cx.strokeStyle=afford?'#fff':'#888';cx.lineWidth=3;cx.beginPath();cx.roundRect(bx,by,bw,bh,8);cx.stroke()}
+      cx.fillStyle=owned?'#6ee89a':locked?'rgba(255,255,255,.3)':'#fff';
+      cx.font='12px Courier New';ftext(BRANCHES[b].tiers[t],bx+bw/2,by+30);
+      if(owned||locked){cx.font='bold 12px Courier New';ftext(owned?'OWNED':'LOCKED',bx+bw/2,by+52)}
+      cx.globalAlpha=1;
+    }
+    /* v0.2.4: each skill's short description sits UNDER its column instead of
+       one summary line at the panel bottom (BRANCHES[b].sd) */
+    cx.fillStyle='rgba(255,255,255,.45)';cx.font='10px Courier New';
+    BRANCHES[b].sd.forEach((s,k)=>ftext(s,ccx,y+266+k*13));
+  }
+  if(p.confirmed){cx.fillStyle='#6ee89a';cx.font='bold 13px Courier New';
+    ftext((p===P1?'press E':'press ENTER')+' again to UNDO',x+w/2,y+h-40)}
+  cx.fillStyle='rgba(255,255,255,.5)';cx.font='13px Courier New';
+  ftext(hint,x+w/2,y+h-16);
+}
+function drawGlobals(p,x,y,hint){
+  const w=560,h=360;
+  panel(x,y,p.color);
+  cx.textAlign='center';cx.fillStyle=p.color;cx.font='bold 22px Courier New';
+  ftext(p.name+' \u2014 GLOBAL EFFECTS'+(p.confirmed?'  [BOUGHT]':''),x+w/2,y+32);
+  cx.fillStyle='rgba(255,255,255,.5)';cx.font='13px Courier New';
+  ftext('pick 1 of 5 \u00b7 hits BOTH players \u00b7 3 rounds each',x+w/2,y+54);
+  cx.fillStyle=globAct.length?'#ffd76a':'rgba(255,255,255,.45)';cx.font='bold 13px Courier New';
+  ftext('ACTIVE: '+(globAct.length?globAct.map(a=>GLOBALS[a.i].name+' ('+a.left+')').join(' \u00b7 '):'none'),x+w/2,y+78);
+  for(let i=0;i<5;i++){
+    const ry=y+92+i*42,sel=p.gsel===i,act=globAct.some(a=>a.i===i);
+    cx.fillStyle=sel?'rgba(255,215,106,.16)':'rgba(255,255,255,.06)';
+    cx.beginPath();cx.roundRect(x+26,ry,w-52,34,6);cx.fill();
+    if(act){cx.strokeStyle='#ffd76a';cx.lineWidth=2;cx.beginPath();cx.roundRect(x+26,ry,w-52,34,6);cx.stroke()}
+    if(sel){cx.strokeStyle='#fff';cx.lineWidth=2;cx.beginPath();cx.roundRect(x+26,ry,w-52,34,6);cx.stroke()}
+    cx.fillStyle=sel?'#fff':'rgba(255,255,255,.6)';cx.font=(sel?'bold ':'')+'14px Courier New';
+    ftext((i+1)+'. '+GLOBALS[i].name+' \u2014 '+GLOBALS[i].desc+(act?' \u00b7 ACTIVE':''),x+w/2,ry+22);
+  }
+  if(!p.confirmed&&p.gsp<1){ /* the deny line stays; 'buying activates it instantly' is gone */
+    cx.globalAlpha=0.4;cx.fillStyle='#ffd76a';cx.font='bold 16px Courier New';
+    ftext('not enough points yet \u2014 win more rallies',x+w/2,y+312);
+    cx.globalAlpha=1;
+  }
+  if(p.confirmed){cx.fillStyle='#6ee89a';cx.font='bold 13px Courier New';
+    ftext((p===P1?'press E':'press ENTER')+' again to UNDO',x+w/2,y+h-40)}
+  cx.fillStyle='rgba(255,255,255,.5)';cx.font='13px Courier New';
+  ftext(hint,x+w/2,y+h-16);
+}
+/* ---------- debug panel & cheat codes ----------
+   Type "debug" anywhere (no input focused) to toggle the dev panel. The
+   rolling keystroke buffer that recognises it is GENERIC: future cheat codes
+   are just more entries in CODES, matched on the tail of the typed letters.
+   The panel is a DOM side panel (the grid lab's sibling) with:
+     * game-state jumps  menu / play / shop / over / reset
+     * live ball tuning  speed (tracks ball.speed), SERVE_SPD, ACC per hit,
+       MAX_SPD cap — the trio is let-bound for exactly this
+     * physics & time    game-speed time scale (loop scales update() with it,
+       substeps scale too), IMMORTAL wall bounce (update(): the goal walls
+       bounce as well, so rallies never end), paused checkbox
+     * skills            per-player tier steppers (0-2) + sp/gsp steppers,
+       MAX/CLEAR, player switch — the same BRANCHES tables the shop uses
+     * global effects    checkbox per GLOBAL (adds/removes globAct entries),
+       duration slider rewrites `left` of active AND new entries
+     * live grid editor  for the round IN PLAY.
+   GRID REUSE (elegant, zero duplication): the grid controls write straight
+   into WP — the single source of truth — then call syncMenu()+schedule(),
+   the lab's own wiring. So this editor reuses the exact generator/rasteriser
+   of the title-screen lab, keeps every DOM (lab + debug) consistent, and can
+   never fork grid truth. forceWarp makes warpOn() true without WARPED
+   DIMENSION; lockGrid makes beginPlay() skip rollWarpGrid() so manual edits
+   survive the round.
+   WHEN ADDING A FEATURE LATER: give it a knob here if sensible, and register
+   any cheat code in CODES. */
+const dbgEl=document.getElementById('dbg');
+let dbgOn=false,dbgFps=60,dbgPlayer=0;
+const dbg={ts:1,duration:3,wallBounce:false,forceWarp:false,lockGrid:false,stuck:false,trail:1,op:1};
+const CODES=[{code:'debug',run:toggleDebug}/*, {code:'...',run:...} future cheats */];
+let typeBuf='';
+function feedType(k){
+  typeBuf=(typeBuf+k).slice(-16);
+  for(const c of CODES)if(typeBuf.endsWith(c.code)){typeBuf='';beep(1046,0.07,'square',0.12);setTimeout(()=>beep(1568,0.1,'square',0.12),80);c.run();return} /* rising two-tone = code accepted */
+}
+const $d=id=>document.getElementById(id);
+const dclamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const dOut=id=>{const e=$d(id),o=$d('o_'+id);if(o)o.textContent=e.value+(e.dataset.u||'')};
+dbgEl.innerHTML=`
+<div class="hd"><b>DEBUG</b><span>type "debug" to toggle · Esc closes</span><button id="dbgclose" title="Close">✕</button></div>
+${sl('d_op','Panel opacity',0.15,1,0.05,1)}
+<h2>Game state</h2>
+<div class="btnrow"><button data-go="play">▶ play</button><button data-go="shop">shop</button><button data-go="over">over</button><button data-go="menu">menu</button><button id="dbgReset">reset</button></div>
+<div id="dbg-info" class="info"></div>
+<h2>Ball</h2>
+${sl('d_spd','Ball speed (tracks live)',50,2000,10,1800)}
+${sl('d_serve','Serve speed',100,1200,10,400)}
+${sl('d_acc','Acceleration / hit',1,1.3,0.005,1.045,'×')}
+${sl('d_max','Max speed cap',400,2400,10,1800)}
+<div class="btnrow"><button id="dbgBallDef">Restore ball defaults</button></div>
+<h2>Physics & time</h2>
+${sl('d_ts','Game speed (time scale)',0.1,3,0.05,1,'×')}
+${sl('d_trail','Trail length',0.2,5,0.1,1,'×')}
+<label class="chk"><input type="checkbox" id="dbgWall"> Wall bounce · IMMORTAL (goal walls bounce — ball never dies)</label>
+<label class="chk"><input type="checkbox" id="dbgPause"> Paused</label>
+<label class="chk"><input type="checkbox" id="dbgStuck"> Stuck-ball rule (whip re-serve when stalled — only while the ball stays on the last hitter's half)</label>
+<h2>Skills & currencies</h2>
+<div class="btnrow"><button id="dbgP1" class="sel">P1</button><button id="dbgP2">P2</button><button id="dbgMaxT">MAX tiers</button><button id="dbgClrT">CLEAR tiers</button></div>
+<div id="dbg-skills"></div>
+<div id="dbg-skillinfo" class="info"></div>
+<h2>Global effects</h2>
+<div id="dbg-globs"></div>
+${sl('d_dur','Duration (rounds) — active & new',1,10,1,3)}
+<div class="btnrow"><button id="dbgClrG">Clear all effects</button></div>
+<h2>Grid — live (round in play)</h2>
+<p class="sub">Writes straight into WP through the lab's own wiring — same generator as the title-screen editor.</p>
+<div class="f"><span>Seed</span><input type="text" id="dbgSeed" value="warp" spellcheck="false"><button id="dbgRnd">Random</button><button id="dbgReroll">Re-roll</button></div>
+<div class="f"><span>Mirror</span><select id="dbgMirror">
+<option value="none">None</option>
+<option value="h">Left ↔ right</option>
+<option value="v">Top ↔ bottom</option>
+<option value="hv">Both axes (4 quadrants)</option>
+<option value="pt">Point symmetry (180° rotation)</option>
+<option value="d">Diagonal</option>
+<option value="dd">Both diagonals</option>
+<option value="kal">Kaleidoscope (n mirror lines)</option>
+<option value="rot">Rotational, no mirror (n-fold)</option>
+</select></div>
+${sl('d_n','Fold / mirror lines (kal·rot)',2,16,1,6)}
+${sl('d_hills','Number of hills',1,120,1,28)}
+${sl('d_spread','Keep hills apart',0,100,1,60,'%')}
+${sl('d_str','Strength',0,130,1,62,'%')}
+${sl('d_pinch','Pinch instead of bulge',0,100,1,0,'%')}
+${sl('d_twist','Twist',0,100,1,0,'%')}
+${sl('d_cells','Cells across',4,100,1,48)}
+${sl('d_lw','Line width',0.2,5,0.1,1)}
+${sl('d_mean','Average hill size',1,80,0.5,12,'%')}
+${sl('d_var','Size variance (0 = equal)',0,100,1,55,'%')}
+<label class="chk"><input type="checkbox" id="dbgShow"> Show hill outlines</label>
+<label class="chk"><input type="checkbox" id="dbgForce"> FORCE warped render (warpOn without WARPED DIMENSION)</label>
+<label class="chk"><input type="checkbox" id="dbgLock"> LOCK grid (rounds keep this grid, no re-roll)</label>
+<p class="sub">When adding a feature later: give it a knob here.</p>`;
+/* dynamic skill + effect rows built from the game's own tables */
+$d('dbg-skills').innerHTML=BRANCHES.map((b,i)=>
+  `<div class="f"><span>${b.name}</span><button class="step" data-k="t" data-b="${i}" data-d="-1">−</button><output id="dbg-t${i}">0</output><button class="step" data-k="t" data-b="${i}" data-d="1">+</button></div>`).join('')
+ +[['sp','SP'],['gsp','GSP']].map(([k,l])=>
+  `<div class="f"><span>${l}</span><button class="step" data-k="${k}" data-d="-1">−</button><output id="dbg-${k}">0</output><button class="step" data-k="${k}" data-d="1">+</button><button class="step" data-k="${k}" data-d="5">+5</button></div>`).join('');
+$d('dbg-globs').innerHTML=GLOBALS.map((g,i)=>`<label class="chk"><input type="checkbox" class="dbg-g" data-i="${i}"> ${g.name}</label>`).join('');
+/* debug slider id -> WP key: the grid section's ONLY mapping */
+const DBGW={d_n:'n',d_hills:'count',d_spread:'spread',d_str:'str',d_pinch:'pinch',d_twist:'twist',d_cells:'cells',d_lw:'lw',d_mean:'mean',d_var:'var'};
+function syncDbgGrid(){
+  $d('dbgSeed').value=WP.seed;$d('dbgMirror').value=WP.mirror;
+  for(const id in DBGW){$d(id).value=WP[DBGW[id]];dOut(id)}
+  $d('dbgShow').checked=WP.show;
+}
+function dbgGo(st){
+  if(st==='menu'){reset();state='menu'}
+  else if(st==='play'){if(state==='menu'||state==='over')reset();else if(state==='shop'){state='play';serveT=1}paused=false}
+  else if(st==='shop'){if(state==='menu'||state==='over'){reset();state='play'}if(!lastScorer)lastScorer=P1;P1.confirmed=false;P2.confirmed=false;state='shop'}
+  else if(st==='over'){state='over'}
+}
+function openDebug(){
+  dbgOn=true;dbgEl.style.display='block';dbgEl.style.opacity=dbg.op;
+  document.body.classList.add('dbg-open');
+  $d('d_spd').value=Math.round(ball.speed);
+  $d('d_serve').value=SERVE_SPD;$d('d_max').value=MAX_SPD;$d('d_acc').value=ACC;$d('d_ts').value=dbg.ts;
+  $d('d_trail').value=dbg.trail;$d('d_op').value=dbg.op;$d('dbgStuck').checked=dbg.stuck;
+  ['d_spd','d_serve','d_max','d_acc','d_ts','d_trail','d_op','d_dur'].forEach(dOut);
+  syncDbgGrid();
+  $d('dbgWall').checked=dbg.wallBounce;$d('dbgPause').checked=paused;
+  dbgTick();
+}
+function closeDebug(){dbgOn=false;dbgEl.style.display='none';document.body.classList.remove('dbg-open')}
+function toggleDebug(){dbgOn?closeDebug():openDebug()}
+/* per-frame refresh while open: info readout, owned values, live ball speed,
+   effect + pause checkbox sync (the game may change them behind the panel) */
+function dbgTick(){
+  const p=dbgPlayer?P2:P1,opp=dbgPlayer?P1:P2;
+  $d('dbg-info').textContent=[
+    `state=${state}${paused?' PAUSED':''} · ${P1.score}–${P2.score} · fps ${Math.round(dbgFps)} · ts=${dbg.ts.toFixed(2)}×`,
+    `P1 sp=${P1.sp} gsp=${P1.gsp} conf=${P1.confirmed?1:0} · P2 sp=${P2.sp} gsp=${P2.gsp} conf=${P2.confirmed?1:0}`,
+    `ball v=${Math.round(Math.hypot(ball.vx,ball.vy))} @(${Math.round(ball.x)},${Math.round(ball.y)}) spin=${ball.spin.toFixed(2)}`,
+    `serveT=${serveT.toFixed(2)} floatT=${floatT.toFixed(2)} hitT=${hitT.toFixed(1)} stuck≤${stuckLimit()}s ${dbg.stuck?'ON':'off'} shake=${shake.toFixed(0)}`,
+    `effects: ${globAct.length?globAct.map(a=>GLOBALS[a.i].name+'('+a.left+')').join(' · '):'none'}`,
+    `grid: ${WP.count} hills · mirror=${WP.mirror} · str=${WP.str} · twist=${WP.twist}${dbg.forceWarp?' · FORCE-WARP':''}${dbg.lockGrid?' · LOCKED':''}`,
+    `warpOn=${warpOn()} · wallBounce=${dbg.wallBounce?'ON (immortal)':'off'}`
+  ].join('\n');
+  for(let i=0;i<5;i++)$d('dbg-t'+i).textContent=p.owned[i];
+  $d('dbg-sp').textContent=p.sp;$d('dbg-gsp').textContent=p.gsp;
+  $d('dbg-skillinfo').textContent=
+    `paddle ${Math.round(paddleH(p,opp))}px · ${Math.round(paddleSpd(p,opp))} px/s\n`+
+    `tiers: ${p.owned.map((v,i)=>v?BRANCHES[i].tiers[v-1]:null).filter(Boolean).join(', ')||'—'}`;
+  dbgEl.querySelectorAll('.dbg-g').forEach(el=>{el.checked=globAct.some(a=>a.i===+el.dataset.i)});
+  $d('dbgPause').checked=paused;
+  const se=$d('d_spd');
+  if(document.activeElement!==se){se.value=Math.round(ball.speed);$d('o_d_spd').textContent=Math.round(ball.speed)}
+}
+/* ---- wiring ---- */
+dbgEl.querySelectorAll('[data-go]').forEach(b=>b.addEventListener('click',()=>dbgGo(b.dataset.go)));
+$d('dbgReset').addEventListener('click',()=>reset());
+$d('dbgclose').addEventListener('click',closeDebug);
+$d('d_spd').addEventListener('input',e=>{
+  const v=+e.target.value,sp=Math.hypot(ball.vx,ball.vy);
+  if(sp>1){ball.vx*=v/sp;ball.vy*=v/sp}
+  ball.speed=v;dOut('d_spd');
+});
+$d('d_serve').addEventListener('input',e=>{SERVE_SPD=+e.target.value;dOut('d_serve')});
+$d('d_acc').addEventListener('input',e=>{ACC=+e.target.value;dOut('d_acc')});
+$d('d_max').addEventListener('input',e=>{MAX_SPD=+e.target.value;dOut('d_max')});
+$d('dbgBallDef').addEventListener('click',()=>{
+  SERVE_SPD=400;MAX_SPD=1800;ACC=1.045;dbg.ts=1;dbg.wallBounce=false;
+  $d('d_serve').value=SERVE_SPD;$d('d_max').value=MAX_SPD;$d('d_acc').value=ACC;$d('d_ts').value=1;$d('dbgWall').checked=false;
+  ['d_serve','d_max','d_acc','d_ts'].forEach(dOut);
+});
+$d('d_ts').addEventListener('input',e=>{dbg.ts=+e.target.value;dOut('d_ts')});
+$d('d_trail').addEventListener('input',e=>{dbg.trail=+e.target.value;dOut('d_trail')});
+$d('d_op').addEventListener('input',e=>{dbg.op=+e.target.value;dbgEl.style.opacity=dbg.op;dOut('d_op')});
+$d('dbgStuck').addEventListener('change',e=>{dbg.stuck=e.target.checked});
+$d('dbgWall').addEventListener('change',e=>{dbg.wallBounce=e.target.checked});
+$d('dbgPause').addEventListener('change',e=>{paused=e.target.checked});
+$d('dbg-skills').querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{
+  const p=dbgPlayer?P2:P1,d=+b.dataset.d;
+  if(b.dataset.k==='t')p.owned[+b.dataset.b]=dclamp(p.owned[+b.dataset.b]+d,0,2);
+  else p[b.dataset.k]=dclamp(p[b.dataset.k]+d,0,99);
+  dbgTick();
+}));
+$d('dbgP1').addEventListener('click',()=>{dbgPlayer=0;$d('dbgP1').classList.add('sel');$d('dbgP2').classList.remove('sel');dbgTick()});
+$d('dbgP2').addEventListener('click',()=>{dbgPlayer=1;$d('dbgP2').classList.add('sel');$d('dbgP1').classList.remove('sel');dbgTick()});
+$d('dbgMaxT').addEventListener('click',()=>{(dbgPlayer?P2:P1).owned=[2,2,2,2,2];dbgTick()});
+$d('dbgClrT').addEventListener('click',()=>{(dbgPlayer?P2:P1).owned=[0,0,0,0,0];dbgTick()});
+dbgEl.querySelectorAll('.dbg-g').forEach(el=>el.addEventListener('change',()=>{
+  const i=+el.dataset.i,ex=globAct.find(a=>a.i===i);
+  if(el.checked&&!ex){globAct.push({i,left:dbg.duration});sBuy()}
+  else if(!el.checked&&ex)globAct=globAct.filter(a=>a.i!==i);
+}));
+$d('d_dur').addEventListener('input',e=>{dbg.duration=+e.target.value;globAct.forEach(a=>a.left=dbg.duration);dOut('d_dur')});
+$d('dbgClrG').addEventListener('click',()=>{globAct=[]});
+for(const id in DBGW)$d(id).addEventListener('input',e=>{WP[DBGW[id]]=+e.target.value;syncMenu();schedule();dOut(id)});
+$d('dbgSeed').addEventListener('input',e=>{WP.seed=e.target.value;syncMenu();schedule()});
+$d('dbgRnd').addEventListener('click',()=>{WP.seed=Math.random().toString(36).slice(2,8);syncMenu();schedule()});
+$d('dbgReroll').addEventListener('click',()=>rollWarpGrid());
+$d('dbgMirror').addEventListener('change',e=>{WP.mirror=e.target.value;syncMenu();schedule()});
+$d('dbgShow').addEventListener('change',e=>{WP.show=e.target.checked;syncMenu();schedule()});
+$d('dbgForce').addEventListener('change',e=>{dbg.forceWarp=e.target.checked});
+$d('dbgLock').addEventListener('change',e=>{dbg.lockGrid=e.target.checked});
+
+/* ---------- loop & init ----------
+   requestAnimationFrame loop: dt clamped to 50 ms (tab-switch safe);
+   hold-R restart with progress bar (rHold = -1 means "wait for release");
+   menu-state housekeeping (step slingshot balls, crosshair cursor, gear
+   visibility, auto-close lab when leaving 'menu'); then update(dt)+draw().
+   Boot: reset() puts us into 'play', then we force state='menu', fit the
+   canvas to the device pixels, roll the first warped grid and start the
+   loop; resize / fullscreenchange re-fit via fitCanvas(). */
+let last=performance.now();
+function loop(now){
+  const dt=Math.min((now-last)/1000,0.05);last=now;
+  warpT=now/1000;
+  dbgFps+=(1/Math.max(dt,1e-4)-dbgFps)*0.05;
+  if(keys['r']){if(rHold>=0){rHold+=dt;if(rHold>=1.2){reset();rHold=-1}}} /* -1 = wait for key release */
+  else rHold=0;
+  const gs=state==='menu';
+  if(gs)stepSballs(dt);
+  cv.style.cursor=gs?'crosshair':'default';
+  if(gearEl.style.display!==(gs?'block':'none'))gearEl.style.display=gs?'block':'none';
+  if(!gs&&menuOpen)closeMenu();
+  update(dt*dbg.ts);if(dbgOn)dbgTick();draw();requestAnimationFrame(loop);
+}
+reset();state='menu';
+fitCanvas();
+rollWarpGrid();
+window.addEventListener('resize',fitCanvas);
+document.addEventListener('fullscreenchange',fitCanvas);
+requestAnimationFrame(loop);
+</script></body></html>
